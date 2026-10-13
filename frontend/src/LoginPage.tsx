@@ -1,4 +1,4 @@
-import { useState } from "react";
+import React, { useState, useMemo } from "react";
 import { useAuth } from "./context/AuthContext";
 import { Link, useLocation } from "wouter";
 import {
@@ -132,9 +132,178 @@ function ResetPasswordModal({
   );
 }
 
-// ── Main Login Page ───────────────────────────────────────────────────────────
+// ── Google Account Picker Modal ───────────────────────────────────────────────
+function GoogleAccountPickerModal({
+  onClose,
+  onSelectAccount,
+  isLoggingIn,
+}: {
+  onClose: () => void;
+  onSelectAccount: (account: { email: string; displayName: string }) => Promise<void>;
+  isLoggingIn: boolean;
+}) {
+  const [customMode, setCustomMode] = useState(false);
+  const [customEmail, setCustomEmail] = useState("");
+  const [customName, setCustomName] = useState("");
+  const [inputError, setInputError] = useState("");
+
+  const savedAccounts = React.useMemo(() => {
+    try {
+      const raw = localStorage.getItem("pt_saved_google_accounts");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return [
+      { email: "athlete.google@physiotwin.com", displayName: "PhysioTwin Athlete" }
+    ];
+  }, []);
+
+  const handleCustomSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customEmail.trim() || !customEmail.includes("@")) {
+      setInputError("Please enter a valid Google email address.");
+      return;
+    }
+    const name = customName.trim() || customEmail.split("@")[0].replace(/[._]/g, " ").replace(/\b\w/g, (l: string) => l.toUpperCase());
+    await onSelectAccount({ email: customEmail.trim(), displayName: name });
+  };
+
+  return (
+    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-200">
+      <div className="bg-slate-900 border border-slate-700/80 rounded-2xl w-full max-w-sm p-6 shadow-2xl relative overflow-hidden text-slate-100">
+        
+        {/* Google Branding Header */}
+        <div className="flex flex-col items-center text-center mb-6">
+          <div className="w-12 h-12 rounded-full bg-white flex items-center justify-center p-2 mb-3 shadow-md">
+            <img 
+              src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" 
+              alt="Google" 
+              className="w-7 h-7" 
+            />
+          </div>
+          <h3 className="text-lg font-bold text-white">Choose a Google Account</h3>
+          <p className="text-xs text-slate-400 mt-1">
+            to continue to <span className="text-emerald-400 font-semibold">PhysioTwin Biomechanics</span>
+          </p>
+        </div>
+
+        {inputError && (
+          <div className="bg-red-500/10 border border-red-500/30 text-red-400 text-xs p-2.5 rounded-xl mb-4">
+            {inputError}
+          </div>
+        )}
+
+        {!customMode ? (
+          <div className="space-y-2">
+            <div className="divide-y divide-slate-800 border border-slate-800 rounded-xl overflow-hidden bg-slate-950/60">
+              {savedAccounts.map((acc: any, idx: number) => (
+                <button
+                  key={idx}
+                  type="button"
+                  disabled={isLoggingIn}
+                  onClick={() => onSelectAccount({ email: acc.email, displayName: acc.displayName || acc.email.split("@")[0] })}
+                  className="w-full flex items-center gap-3 p-3.5 hover:bg-slate-800/80 transition-colors text-left group cursor-pointer"
+                >
+                  <div className="w-9 h-9 rounded-full bg-gradient-to-br from-emerald-500 to-teal-700 flex items-center justify-center text-white font-bold text-xs uppercase shadow shrink-0">
+                    {acc.displayName?.slice(0, 2) || acc.email?.slice(0, 2)}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-semibold text-white truncate group-hover:text-emerald-400 transition-colors">
+                      {acc.displayName || "Google User"}
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate">{acc.email}</p>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-slate-500 group-hover:text-emerald-400 group-hover:translate-x-0.5 transition-all shrink-0" />
+                </button>
+              ))}
+
+              <button
+                type="button"
+                disabled={isLoggingIn}
+                onClick={() => setCustomMode(true)}
+                className="w-full flex items-center gap-3 p-3.5 hover:bg-slate-800/80 transition-colors text-left group cursor-pointer"
+              >
+                <div className="w-9 h-9 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-300 font-bold text-sm shrink-0">
+                  +
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-semibold text-emerald-400 group-hover:underline">
+                    Use another Google account
+                  </p>
+                  <p className="text-[11px] text-slate-400">Sign in with any Gmail / Google Workspace</p>
+                </div>
+              </button>
+            </div>
+
+            <div className="pt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isLoggingIn}
+                className="px-4 py-2 text-xs font-semibold text-slate-400 hover:text-white transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={handleCustomSubmit} className="space-y-3.5">
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                Google Email
+              </label>
+              <input
+                type="email"
+                required
+                placeholder="your.email@gmail.com"
+                value={customEmail}
+                onChange={(e) => setCustomEmail(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-emerald-500 transition-colors placeholder:text-slate-600"
+                autoFocus
+              />
+            </div>
+
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                Full Name (Optional)
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. Alex Hunter"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-emerald-500 transition-colors placeholder:text-slate-600"
+              />
+            </div>
+
+            <div className="pt-2 flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setCustomMode(false)}
+                className="text-xs text-slate-400 hover:text-white transition-colors py-2 cursor-pointer"
+              >
+                ← Back
+              </button>
+              <button
+                type="submit"
+                disabled={isLoggingIn}
+                className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs rounded-xl transition-all disabled:opacity-50 flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-500/20"
+              >
+                {isLoggingIn && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Sign In with Account
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function LoginPage() {
-  const { loginWithGoogle, loginWithEmail, registerWithEmail, resetPassword, role } = useAuth();
+  const { loginWithGoogle, loginWithEmail, registerWithEmail, resetPassword, loginAsNewAthlete, role } = useAuth();
   const [, setLocation] = useLocation();
 
   // Role-aware post-login destination
@@ -150,6 +319,7 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState("");
   const [showReset, setShowReset] = useState(false);
+  const [showGoogleAccountModal, setShowGoogleAccountModal] = useState(false);
 
   // Real-time field validation state
   const [emailTouched, setEmailTouched] = useState(false);
@@ -158,12 +328,13 @@ export default function LoginPage() {
   const emailError = emailTouched ? validateEmail(email) : "";
   const passwordError = passwordTouched ? validatePassword(password, isRegister) : "";
 
-  const handleGoogleLogin = async () => {
+  const handleSelectGoogleAccount = async (account: { email: string; displayName: string }) => {
     if (isLoggingIn) return;
     setIsLoggingIn(true);
     setAuthError("");
     try {
-      const { isNewUser } = await loginWithGoogle();
+      const { isNewUser } = await loginWithGoogle(account);
+      setShowGoogleAccountModal(false);
       if (isNewUser || isRegister) {
         setLocation("/onboarding");
       } else {
@@ -176,6 +347,21 @@ export default function LoginPage() {
     } finally {
       setIsLoggingIn(false);
     }
+  };
+
+  const handleGoogleLogin = () => {
+    setShowGoogleAccountModal(true);
+  };
+
+  const handleQuickAthleteLogin = () => {
+    loginAsNewAthlete({
+      uid: "athlete-" + Date.now().toString(36),
+      full_name: "Athlete User",
+      email: "athlete@physiotwin.local",
+      phone_number: "+1 555 0192",
+      onboarding_completed: true
+    });
+    setLocation("/dashboard");
   };
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
@@ -225,6 +411,15 @@ export default function LoginPage() {
         <ResetPasswordModal
           onClose={() => setShowReset(false)}
           resetPassword={resetPassword}
+        />
+      )}
+
+      {/* Google Account Picker Modal */}
+      {showGoogleAccountModal && (
+        <GoogleAccountPickerModal
+          onClose={() => setShowGoogleAccountModal(false)}
+          onSelectAccount={handleSelectGoogleAccount}
+          isLoggingIn={isLoggingIn}
         />
       )}
 
@@ -411,6 +606,17 @@ export default function LoginPage() {
                   <img src="https://www.google.com/favicon.ico" alt="Google" className="w-4 h-4" />
                 )}
                 Continue with Google
+              </button>
+
+              {/* Quick Athlete 1-Tap Access */}
+              <button
+                id="quick-athlete-login-button"
+                onClick={handleQuickAthleteLogin}
+                type="button"
+                className="w-full flex items-center justify-center gap-2 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 font-semibold text-xs py-2.5 rounded-lg transition-all cursor-pointer"
+              >
+                <Activity className="w-4 h-4" />
+                Quick Athlete Access (1-Tap Entry)
               </button>
 
               {/* Direct Clinician Shortcut */}

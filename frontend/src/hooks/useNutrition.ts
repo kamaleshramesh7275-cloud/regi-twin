@@ -80,7 +80,7 @@ export const DEFAULT_NUTRITION_TARGETS: UserNutritionTargets = {
 
 export function useTodayNutrition(userId?: string | null, date?: string) {
   const queryClient = useQueryClient();
-  const effectiveUserId = userId || "default_user";
+  const effectiveUserId = userId || "default_athlete";
 
   const queryKey = ["nutrition", "daily", effectiveUserId, date || "today"];
 
@@ -94,17 +94,9 @@ export function useTodayNutrition(userId?: string | null, date?: string) {
   } = useQuery<DailyNutritionData>({
     queryKey,
     queryFn: async () => {
-      if (!userId) {
-        return {
-          date: date || new Date().toISOString().split("T")[0],
-          totals: { calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0, water_ml: 0, micros: {} },
-          meals: [],
-          water_ml: 0,
-        };
-      }
       return await api.getDailyNutrition(effectiveUserId, date);
     },
-    enabled: !!effectiveUserId,
+    enabled: true,
   });
 
   // Log Meal Mutation with automatic cache invalidation
@@ -200,29 +192,27 @@ export function useTodayNutrition(userId?: string | null, date?: string) {
 }
 
 export function useWeeklyNutrition(userId?: string | null) {
-  const effectiveUserId = userId || "default_user";
+  const effectiveUserId = userId || "default_athlete";
 
   return useQuery({
     queryKey: ["nutrition", "weekly", effectiveUserId],
     queryFn: async () => {
-      if (!userId) return { nutrition: [] };
       return await api.getWeeklyNutrition(effectiveUserId);
     },
-    enabled: !!effectiveUserId,
+    enabled: true,
   });
 }
 
 export function useWeightHistory(userId?: string | null, limit = 30) {
   const queryClient = useQueryClient();
-  const effectiveUserId = userId || "default_user";
+  const effectiveUserId = userId || "default_athlete";
 
   const query = useQuery({
     queryKey: ["nutrition", "weight", effectiveUserId, limit],
     queryFn: async () => {
-      if (!userId) return [];
       return await api.getWeightHistory(effectiveUserId, limit);
     },
-    enabled: !!effectiveUserId,
+    enabled: true,
   });
 
   const logWeightMutation = useMutation({

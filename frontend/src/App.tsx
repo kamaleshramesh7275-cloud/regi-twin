@@ -148,6 +148,7 @@ function AppContent() {
           <Route path="/projection"><ProtectedRoute component={TwinPage} /></Route>
           <Route path="/leaderboard"><ProtectedRoute component={LeaderboardPage} /></Route>
           <Route path="/nutrition-recovery"><ProtectedRoute component={NutritionRecovery} /></Route>
+          <Route path="/nutrition"><ProtectedRoute component={NutritionRecovery} /></Route>
           <Route path="/muscular-strain"><ProtectedRoute component={WorkoutStrain} /></Route>
           <Route path="/exercises"><ProtectedRoute component={ExerciseLibrary} /></Route>
           <Route path="/workout-logger"><ProtectedRoute component={WorkoutLogger} /></Route>

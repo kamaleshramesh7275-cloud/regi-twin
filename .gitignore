@@ -33,3 +33,4 @@ Thumbs.db
 # Android build outputs & binaries
 *.apk
 *.aab
+backend/uploads/

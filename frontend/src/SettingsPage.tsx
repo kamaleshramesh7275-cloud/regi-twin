@@ -71,22 +71,22 @@ export default function SettingsPage() {
   const [saveSuccess, setSaveSuccess] = useState(false);
 
   // Derive the best default name/email from the authenticated user
-  const defaultName = user?.displayName || user?.email?.split("@")[0] || "Athlete";
+  const defaultName = user?.displayName || user?.email?.split("@")[0] || "Athlete User";
   const defaultEmail = user?.email || "athlete@physiotwin.local";
 
   const [profile, setProfile] = useState({
     full_name: defaultName,
     email: defaultEmail,
-    age: 0,
-    height_cm: 0,
-    weight_kg: 0,
-    biological_sex: "Prefer not to say",
+    age: 28,
+    height_cm: 175,
+    weight_kg: 74,
+    biological_sex: "Male",
     activity_level: "Moderately Active",
-    twin_mode: "General Human",
-    primary_pain_zone: "None / Baseline Healthy",
-    baseline_pain_level: 1,
-    tsk_score: 22,
-    goals: ["General Tracking"],
+    twin_mode: "Athlete",
+    primary_pain_zone: "Knee (ACL / Patellar)",
+    baseline_pain_level: 2,
+    tsk_score: 24,
+    goals: ["Athletic Performance", "Rehab & Recovery"],
   });
 
   // Load stored profile — checks pt_current_user_profile (set by onboarding/AuthContext)
@@ -103,10 +103,30 @@ export default function SettingsPage() {
         if (globalCached) {
           try {
             const parsed = JSON.parse(globalCached);
-            // Only use global cache if it belongs to this UID or has no UID attached
-            if (!parsed.uid || parsed.uid === uid) {
-              localParsed = parsed;
-            }
+            localParsed = parsed;
+          } catch (e) {}
+        }
+      }
+
+      if (!localParsed) {
+        const sessionRaw = localStorage.getItem("physiotwin_active_session");
+        if (sessionRaw) {
+          try {
+            const s = JSON.parse(sessionRaw);
+            localParsed = {
+              full_name: s.displayName || defaultName,
+              email: s.email || defaultEmail,
+              age: 28,
+              height_cm: 175,
+              weight_kg: 74,
+              biological_sex: "Male",
+              activity_level: "Moderately Active",
+              twin_mode: "Athlete",
+              primary_pain_zone: "Knee (ACL / Patellar)",
+              baseline_pain_level: 2,
+              tsk_score: 24,
+              goals: ["Athletic Performance", "Rehab & Recovery"],
+            };
           } catch (e) {}
         }
       }
@@ -121,13 +141,14 @@ export default function SettingsPage() {
             ...fetched,
             full_name: fetched.full_name || localParsed?.full_name || localParsed?.fullName || user?.displayName || user?.email?.split("@")[0] || prev.full_name,
             email: fetched.email || localParsed?.email || user?.email || prev.email,
-            biological_sex: fetched.sex || fetched.biological_sex || localParsed?.biological_sex || localParsed?.biologicalSex || prev.biological_sex,
-            height_cm: fetched.height || fetched.height_cm || localParsed?.height_cm || localParsed?.heightCm || prev.height_cm,
-            weight_kg: fetched.weight || fetched.weight_kg || localParsed?.weight_kg || localParsed?.weightKg || prev.weight_kg,
-            activity_level: localParsed?.activity_level || localParsed?.activityLevel || prev.activity_level,
-            twin_mode: fetched.mode || fetched.twin_mode || localParsed?.twin_mode || localParsed?.twinMode || prev.twin_mode,
-            primary_pain_zone: localParsed?.primary_pain_zone || localParsed?.primaryPainZone || prev.primary_pain_zone,
-            baseline_pain_level: localParsed?.baseline_pain_level ?? localParsed?.baselinePainLevel ?? prev.baseline_pain_level,
+            age: fetched.age || localParsed?.age || prev.age || 28,
+            biological_sex: fetched.sex || fetched.biological_sex || localParsed?.biological_sex || localParsed?.biologicalSex || prev.biological_sex || "Male",
+            height_cm: fetched.height || fetched.height_cm || localParsed?.height_cm || localParsed?.heightCm || prev.height_cm || 175,
+            weight_kg: fetched.weight || fetched.weight_kg || localParsed?.weight_kg || localParsed?.weightKg || prev.weight_kg || 74,
+            activity_level: localParsed?.activity_level || localParsed?.activityLevel || prev.activity_level || "Moderately Active",
+            twin_mode: fetched.mode || fetched.twin_mode || localParsed?.twin_mode || localParsed?.twinMode || prev.twin_mode || "Athlete",
+            primary_pain_zone: localParsed?.primary_pain_zone || localParsed?.primaryPainZone || prev.primary_pain_zone || "Knee (ACL / Patellar)",
+            baseline_pain_level: localParsed?.baseline_pain_level ?? localParsed?.baselinePainLevel ?? prev.baseline_pain_level ?? 2,
             goals: fetched.goals || localParsed?.goals || prev.goals,
           }));
           return;
@@ -143,13 +164,14 @@ export default function SettingsPage() {
           ...localParsed,
           full_name: localParsed.full_name || localParsed.fullName || user?.displayName || user?.email?.split("@")[0] || prev.full_name,
           email: localParsed.email || user?.email || prev.email,
-          biological_sex: localParsed.biological_sex || localParsed.biologicalSex || prev.biological_sex,
-          height_cm: localParsed.height_cm || localParsed.heightCm || prev.height_cm,
-          weight_kg: localParsed.weight_kg || localParsed.weightKg || prev.weight_kg,
-          activity_level: localParsed.activity_level || localParsed.activityLevel || prev.activity_level,
-          twin_mode: localParsed.twin_mode || localParsed.twinMode || prev.twin_mode,
-          primary_pain_zone: localParsed.primary_pain_zone || localParsed.primaryPainZone || prev.primary_pain_zone,
-          baseline_pain_level: localParsed.baseline_pain_level ?? localParsed.baselinePainLevel ?? prev.baseline_pain_level,
+          age: localParsed.age || prev.age || 28,
+          biological_sex: localParsed.biological_sex || localParsed.biologicalSex || prev.biological_sex || "Male",
+          height_cm: localParsed.height_cm || localParsed.heightCm || prev.height_cm || 175,
+          weight_kg: localParsed.weight_kg || localParsed.weightKg || prev.weight_kg || 74,
+          activity_level: localParsed.activity_level || localParsed.activityLevel || prev.activity_level || "Moderately Active",
+          twin_mode: localParsed.twin_mode || localParsed.twinMode || prev.twin_mode || "Athlete",
+          primary_pain_zone: localParsed.primary_pain_zone || localParsed.primaryPainZone || prev.primary_pain_zone || "Knee (ACL / Patellar)",
+          baseline_pain_level: localParsed.baseline_pain_level ?? localParsed.baselinePainLevel ?? prev.baseline_pain_level ?? 2,
           goals: localParsed.goals || prev.goals,
         }));
       } else {
@@ -157,6 +179,9 @@ export default function SettingsPage() {
           ...prev,
           full_name: user?.displayName || user?.email?.split("@")[0] || prev.full_name,
           email: user?.email || prev.email,
+          age: 28,
+          height_cm: 175,
+          weight_kg: 74,
         }));
       }
     };

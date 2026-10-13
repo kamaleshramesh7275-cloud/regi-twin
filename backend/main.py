@@ -809,6 +809,21 @@ def get_workout_strain_stats(user_id: str, db: Session = Depends(get_db)):
 
 # ── NATIVE FOOD & NUTRITION ENDPOINTS ─────────────────────────────────────────
 
+class NutritionLogItem(BaseModel):
+    food_id: Optional[str] = None
+    name: str
+    portion_g: float = 100.0
+    calories: float = 0.0
+    protein_g: float = 0.0
+    carbs_g: float = 0.0
+    fat_g: float = 0.0
+    micros: Optional[Dict[str, Any]] = None
+
+class NutritionLogRequest(BaseModel):
+    meal_type: str = "Snack"
+    items: List[NutritionLogItem]
+    notes: Optional[str] = None
+
 @app.get("/foods/search")
 def search_foods_database(q: Optional[str] = None, category: Optional[str] = None, db: Session = Depends(get_db)):
     query = db.query(models.Food)

@@ -5,7 +5,7 @@ import {
   Camera, CheckCircle2, ChevronRight, Loader2,
   Eye, Activity, Brain, Sparkles, BarChart3, Zap,
   PersonStanding, Dumbbell, ArrowRight, Clock,
-  Plus, FileText, UploadCloud, CheckCircle, ImagePlus, ShieldCheck, Calendar, History, AlertTriangle
+  Plus, FileText, UploadCloud, CheckCircle, ImagePlus, ShieldCheck, Calendar, History, AlertTriangle, SwitchCamera
 } from "lucide-react";
 import { api } from "./api";
 import { auth } from "./firebase";
@@ -289,17 +289,39 @@ function CaptureEngineContent() {
     return () => clearInterval(id);
   }, [stage]);
 
+  const [cameraFacing, setCameraFacing] = useState<"environment" | "user">("user");
+
   // ── Helper to start camera ──────────────────────────────────────────────────
-  const startCamera = async () => {
+  const startCamera = async (overrideFacing?: "environment" | "user") => {
+    const facing = overrideFacing || cameraFacing;
     try {
+      // Stop existing stream tracks to allow switching or reinitialization
+      if (videoRef.current && videoRef.current.srcObject) {
+        try {
+          const tracks = (videoRef.current.srcObject as MediaStream).getTracks();
+          tracks.forEach(track => track.stop());
+        } catch {}
+        videoRef.current.srcObject = null;
+      }
+
       let stream: MediaStream | null = null;
       try {
         stream = await navigator.mediaDevices.getUserMedia({ 
-          video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } 
+          video: { 
+            facingMode: { ideal: facing }, 
+            width: { ideal: 1280 }, 
+            height: { ideal: 720 } 
+          } 
         });
       } catch {
-        // Fallback simple video constraint
-        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ 
+            video: { facingMode: facing } 
+          });
+        } catch {
+          // Fallback simple video constraint
+          stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        }
       }
       if (videoRef.current && stream) {
         videoRef.current.srcObject = stream;
@@ -311,6 +333,12 @@ function CaptureEngineContent() {
       setModelError(true);
       return null;
     }
+  };
+
+  const toggleCamera = async () => {
+    const nextFacing = cameraFacing === "environment" ? "user" : "environment";
+    setCameraFacing(nextFacing);
+    await startCamera(nextFacing);
   };
 
   // ── Begin recording ──────────────────────────────────────────────────────
@@ -1651,7 +1679,19 @@ function CaptureEngineContent() {
               {stage === "pre-scan-verify" ? "Camera Active — Verifying Stance" : stage === "countdown" ? "Camera Active — Preparing" : mode === "standing-posture" ? "Posture Scan" : "Recording"}
             </span>
           </div>
-          <span className="font-mono-numbers text-xl font-black text-primary">{formatTime(elapsed)}</span>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={toggleCamera}
+              type="button"
+              className="flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-200 border border-slate-700/80 transition-all cursor-pointer shadow-sm hover:border-emerald-500/50"
+              title={`Currently using ${cameraFacing === 'environment' ? 'Rear (Back)' : 'Front (Selfie)'} Camera. Tap to switch.`}
+            >
+              <SwitchCamera className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="hidden sm:inline">{cameraFacing === "environment" ? "Rear Camera" : "Front Camera"}</span>
+              <span className="sm:hidden">{cameraFacing === "environment" ? "Rear" : "Front"}</span>
+            </button>
+            <span className="font-mono-numbers text-xl font-black text-primary">{formatTime(elapsed)}</span>
+          </div>
         </header>
 
         <div className="flex flex-col md:flex-row flex-1 overflow-hidden relative">
