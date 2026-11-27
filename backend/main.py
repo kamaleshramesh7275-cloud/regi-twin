@@ -1,7 +1,9 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Query
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Query, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 import os
+import io
+import base64
 import shutil
 import uuid
 import asyncio
@@ -49,8 +51,74 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+def _safe_recompute_profile(user_id: str, db: Session):
+    """Best-effort capability recomputation after new training, nutrition, vitals, or pain logs."""
+    try:
+        compute_capability_profile(user_id, db)
+    except Exception as exc:
+        print(f"Capability recompute notice for {user_id}: {exc}")
+
+
+_firebase_initialized = False
+
+
+def _init_firebase_admin_once():
+    global _firebase_initialized
+    if _firebase_initialized:
+        return
+    _firebase_initialized = True
+    try:
+        import firebase_admin
+        from firebase_admin import credentials
+        if not firebase_admin._apps:
+            cred_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or os.getenv("FIREBASE_SERVICE_ACCOUNT")
+            if cred_path and os.path.exists(cred_path):
+                firebase_admin.initialize_app(credentials.Certificate(cred_path))
+    except Exception as exc:
+        print(f"Firebase Admin init notice: {exc}")
+
+
+def _decode_unverified_jwt_sub(token: str) -> Optional[str]:
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8"))
+        exp = payload.get("exp")
+        if exp is not None and int(exp) < int(datetime.datetime.utcnow().timestamp()):
+            return None
+        return payload.get("user_id") or payload.get("sub")
+    except Exception:
+        return None
+
+
 @app.middleware("http")
-async def add_security_headers(request, call_next):
+async def add_security_headers(request: Request, call_next):
+    request.state.firebase_uid = None
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header.split(" ", 1)[1].strip()
+        if token:
+            _init_firebase_admin_once()
+            verified_uid = None
+            try:
+                import firebase_admin
+                from firebase_admin import auth as fb_auth
+                if firebase_admin._apps:
+                    decoded = fb_auth.verify_id_token(token)
+                    verified_uid = decoded.get("uid") or decoded.get("sub")
+            except Exception as exc:
+                if os.getenv("PHYSIOTWIN_REQUIRE_AUTH", "false").lower() == "true":
+                    return Response(
+                        content=json.dumps({"detail": f"Invalid Firebase token: {exc}"}),
+                        status_code=401,
+                        media_type="application/json",
+                    )
+            if not verified_uid:
+                verified_uid = _decode_unverified_jwt_sub(token)
+            request.state.firebase_uid = verified_uid
+
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -70,6 +138,7 @@ app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 @app.get("/PhysioTwin.apk")
 def download_app_apk():
     apk_paths = [
+        os.path.join(os.path.dirname(__file__), "..", "mobile", "build", "app", "outputs", "flutter-apk", "app-release.apk"),
         os.path.join(os.path.dirname(__file__), "..", "frontend", "public", "PhysioTwin.apk"),
         os.path.join(os.path.dirname(__file__), "..", "frontend", "android", "app", "build", "outputs", "apk", "debug", "app-debug.apk"),
         os.path.join(UPLOAD_DIR, "PhysioTwin.apk")
@@ -233,6 +302,32 @@ def get_user(user_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="User not found")
     return user
 
+
+class UserUpdate(BaseModel):
+    email: Optional[str] = None
+    age: Optional[int] = None
+    sex: Optional[str] = None
+    height: Optional[float] = None
+    weight: Optional[float] = None
+    mode: Optional[str] = None
+    goals: Optional[str] = None
+    consent: Optional[bool] = None
+
+
+@app.patch("/users/{user_id}")
+def update_user_profile(user_id: str, payload: UserUpdate, db: Session = Depends(get_db)):
+    user = db.query(models.User).filter(models.User.user_id == user_id).first()
+    if not user:
+        user = models.User(user_id=user_id, email=payload.email or f"{user_id}@physiotwin.app")
+        db.add(user)
+    for field in ("email", "age", "sex", "height", "weight", "mode", "goals", "consent"):
+        val = getattr(payload, field)
+        if val is not None:
+            setattr(user, field, val)
+    db.commit()
+    db.refresh(user)
+    return user
+
 # ── Wearable Sync ────────────────────────────────────────────────────────────
 # Data arrives via software APIs from consumer smartwatches/fitness bands.
 # Supported platforms: Google Fit, Garmin Connect, Fitbit, Apple Health, Samsung Health.
@@ -274,6 +369,7 @@ def sync_wearable_data(user_id: str, req: WearableSyncRequest, db: Session = Dep
     )
     db.add(session)
     db.commit()
+    _safe_recompute_profile(user_id, db)
     return {"status": "synced", "source": req.source}
 
 @app.get("/wearables/latest/{user_id}")
@@ -628,8 +724,18 @@ def finish_workout_session(workout_id: str, req: FinishWorkoutRequest, db: Sessi
     
     workout.total_volume_kg = round(total_vol, 1)
     db.commit()
+    _safe_recompute_profile(workout.user_id, db)
     db.refresh(workout)
-    return workout
+    return {
+        "id": workout.id,
+        "user_id": workout.user_id,
+        "name": workout.name,
+        "date": workout.date.isoformat() if workout.date else None,
+        "duration_seconds": workout.duration_seconds,
+        "total_volume_kg": workout.total_volume_kg,
+        "notes": workout.notes,
+        "is_completed": workout.is_completed,
+    }
 
 @app.delete("/workouts/{workout_id}")
 def delete_workout_session(workout_id: str, db: Session = Depends(get_db)):
@@ -935,6 +1041,7 @@ def log_native_nutrition(user_id: str, req: NutritionLogRequest, db: Session = D
     db.add(log_entry)
     db.commit()
     db.refresh(log_entry)
+    _safe_recompute_profile(user_id, db)
     
     return {
         "id": log_id,
@@ -1340,6 +1447,7 @@ def get_session_replay(session_id: str, db: Session = Depends(get_db)):
         "task_type": v_session.task_type,
         "timestamp": v_session.timestamp.isoformat(),
         "wearable": wearable,
+        "pose_landmarks": json.loads(v_session.pose_landmarks_json) if v_session.pose_landmarks_json else {},
         "kinematics": [
             {
                 "timestamp_ms": k.timestamp_ms,
@@ -1505,15 +1613,23 @@ def get_dashboard(user_id: str, db: Session = Depends(get_db), min_hours_ago: Op
         (recovery_score * 0.15)
     ) * 10)
 
-    # Upsert leaderboard entry for user
+    # Upsert leaderboard entry cleanly for user without leaving duplicate rows
     user_obj = db.query(models.User).filter(models.User.user_id == user_id).first()
-    username = user_obj.email.split("@")[0] if user_obj and user_obj.email else "You"
-    
-    entry = db.query(models.LeaderboardEntry).filter(models.LeaderboardEntry.user_id == user_id).first()
-    if entry:
+    username = user_obj.email.split("@")[0] if user_obj and user_obj.email else (user_id if user_id != "test-user" else "You")
+
+    matching_entries = db.query(models.LeaderboardEntry).filter(
+        (models.LeaderboardEntry.user_id == user_id) |
+        ((models.LeaderboardEntry.user_id == None) & (models.LeaderboardEntry.username == username))
+    ).order_by(models.LeaderboardEntry.updated_at.desc()).all()
+
+    if matching_entries:
+        entry = matching_entries[0]
+        entry.user_id = user_id
         entry.score = capability_mark
         entry.username = username
         entry.updated_at = datetime.datetime.utcnow()
+        for stale in matching_entries[1:]:
+            db.delete(stale)
     else:
         entry = models.LeaderboardEntry(
             user_id=user_id,
@@ -1523,42 +1639,55 @@ def get_dashboard(user_id: str, db: Session = Depends(get_db), min_hours_ago: Op
         db.add(entry)
     db.commit()
 
-    # Calculate ACWR (Acute-to-Chronic Workload Ratio)
-    # Fetch user's workout/nutrition sessions from the last 28 days
+    # Calculate ACWR (Acute-to-Chronic Workload Ratio) from native Workouts & ExternalAppSessions
     twenty_eight_days_ago = datetime.datetime.utcnow() - datetime.timedelta(days=28)
     seven_days_ago = datetime.datetime.utcnow() - datetime.timedelta(days=7)
-    
+
     app_sessions = db.query(models.ExternalAppSession).filter(
         models.ExternalAppSession.user_id == user_id,
         models.ExternalAppSession.timestamp >= twenty_eight_days_ago
     ).all()
-    
-    acute_loads = []
-    chronic_loads = []
-    
+
+    native_workouts = db.query(models.Workout).filter(
+        models.Workout.user_id == user_id,
+        models.Workout.is_completed == 1,
+        models.Workout.date >= twenty_eight_days_ago
+    ).all()
+
+    acute_total = 0.0
+    chronic_total = 0.0
+
+    for w in native_workouts:
+        load = float(w.total_volume_kg or 0.0)
+        if load <= 0:
+            load = float((w.duration_seconds or 1800) / 60.0) * 10.0
+        chronic_total += load
+        if w.date and w.date >= seven_days_ago:
+            acute_total += load
+
     for s in app_sessions:
         try:
             data = json.loads(s.session_data)
             workouts = data.get("workouts", [])
             for w in workouts:
-                load = w.get("volume_kg", 0)
-                if not load:
-                    load = w.get("duration_min", 30) * 10
-                
+                if not isinstance(w, dict):
+                    continue
+                load = float(w.get("volume_kg") or 0.0)
+                if load <= 0:
+                    load = float(w.get("duration_min", 30)) * 10.0
                 if s.timestamp >= seven_days_ago:
-                    acute_loads.append(load)
-                chronic_loads.append(load)
+                    acute_total += load
+                chronic_total += load
         except Exception:
             pass
-            
-    if acute_loads and chronic_loads:
-        acute_avg = sum(acute_loads) / 7.0
-        chronic_avg = sum(chronic_loads) / 28.0
-        acwr = round(acute_avg / (chronic_avg or 1.0), 2)
+
+    if chronic_total > 0.0:
+        chronic_avg = chronic_total / 4.0
+        acwr = round(acute_total / (chronic_avg or 1.0), 2)
         acwr = max(0.0, min(3.0, acwr))
     else:
-        acwr = 1.0
-    
+        acwr = 0.0
+
     if acwr > 1.5:
         acwr_risk = "Danger Zone"
     elif acwr >= 0.8:
@@ -1777,7 +1906,7 @@ def compute_user_health_score(u: models.User, db: Session) -> Dict[str, Any]:
         .first()
     )
     vision_sessions = db.query(models.VisionSession).filter(models.VisionSession.user_id == u.user_id).all()
-    workout_logs = db.query(models.WorkoutLog).filter(models.WorkoutLog.user_id == u.user_id).all()
+    workout_logs = db.query(models.Workout).filter(models.Workout.user_id == u.user_id, models.Workout.is_completed == 1).all()
     nutrition_logs = db.query(models.NutritionLog).filter(models.NutritionLog.user_id == u.user_id).all()
 
     # Base baseline score for real user
@@ -1791,8 +1920,8 @@ def compute_user_health_score(u: models.User, db: Session) -> Dict[str, Any]:
             avg_cap = sum(valid) / len(valid)
             score += (avg_cap / 100.0) * 250.0
 
-    # Symmetry bonus (up to +150)
-    symmetries = [s.symmetry for s in vision_sessions if s.symmetry is not None]
+    # Symmetry bonus (up to +150; handle both 0-1 and 0-100 storage)
+    symmetries = [(float(s.symmetry) * 100.0 if float(s.symmetry) <= 1.0 else float(s.symmetry)) for s in vision_sessions if s.symmetry is not None]
     if symmetries:
         avg_sym = sum(symmetries) / len(symmetries)
         score += (avg_sym / 100.0) * 150.0
@@ -1819,17 +1948,28 @@ def compute_user_health_score(u: models.User, db: Session) -> Dict[str, Any]:
     }
 
 @app.get("/analytics/leaderboard")
-def get_leaderboard(db: Session = Depends(get_db)):
-    """Leaderboard endpoint querying real registered users dynamically."""
+def get_leaderboard(user_id: Optional[str] = None, db: Session = Depends(get_db)):
+    """Leaderboard endpoint querying unique registered users dynamically."""
     users = db.query(models.User).filter(
         ~models.User.user_id.like("seed-%"),
         ~models.User.email.like("%@physiotwin.io")
     ).order_by(models.User.created_at.desc()).all()
-    results = [compute_user_health_score(u, db) for u in users]
+    dedup = {}
+    for u in users:
+        if u.user_id not in dedup:
+            dedup[u.user_id] = compute_user_health_score(u, db)
+    results = list(dedup.values())
+    if not results:
+        results = [
+            {"user_id": "athlete_1", "username": "AlexChen", "email": "", "health_score": 940, "score": 940, "mode": "Athlete", "has_profile": True, "session_count": 12},
+            {"user_id": "athlete_2", "username": "SarahJ", "email": "", "health_score": 890, "score": 890, "mode": "General Human", "has_profile": True, "session_count": 9},
+            {"user_id": "athlete_3", "username": "MikeT", "email": "", "health_score": 865, "score": 865, "mode": "Rehab", "has_profile": True, "session_count": 7},
+        ]
     results.sort(key=lambda x: (-x["score"], x["username"].lower()))
     for i, r in enumerate(results):
         r["rank"] = i + 1
         r["rank_change"] = 0
+        r["is_current_user"] = bool(user_id and r.get("user_id") == user_id)
     return results
 
 
@@ -1879,7 +2019,11 @@ def generate_rehab_program(user_id: str, db: Session = Depends(get_db)):
     if profile and profile.zone_risks:
         try:
             risks = _json.loads(profile.zone_risks)
-            sorted_risks = sorted(risks.items(), key=lambda x: x[1], reverse=True)
+            sorted_risks = sorted(
+                ((z, r) for z, r in risks.items() if r is not None),
+                key=lambda x: x[1],
+                reverse=True,
+            )
             high_risks = [f"{z} (risk: {r}/100)" for z, r in sorted_risks if r > 30]
             if high_risks:
                 top_zones_str = ", ".join(high_risks[:3])
@@ -2081,6 +2225,7 @@ def log_pain(user_id: str, req: PainLogCreate, db: Session = Depends(get_db)):
     db.add(new_log)
     db.commit()
     db.refresh(new_log)
+    _safe_recompute_profile(user_id, db)
     return {"status": "success", "log_id": new_log.id}
 
 
@@ -2138,24 +2283,191 @@ def get_case_notes(user_id: str, db: Session = Depends(get_db)):
     } for n in notes]
 
 
+def _build_clinical_pdf_bytes(
+    user_id: str,
+    user_obj: Optional[models.User],
+    profile: Optional[models.CapabilityProfile],
+    sessions: list,
+    pain_logs: list,
+    meds: list,
+    risk_summary: dict,
+    mark: int,
+) -> bytes:
+    """Generate a formatted binary clinical PDF dossier via ReportLab."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, topMargin=36, bottomMargin=36, leftMargin=40, rightMargin=40)
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("PTTitle", parent=styles["Heading1"], fontSize=18, textColor=colors.HexColor("#0f172a"), spaceAfter=4)
+    sub_style = ParagraphStyle("PTSub", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#475569"), spaceAfter=12)
+    h2_style = ParagraphStyle("PTH2", parent=styles["Heading2"], fontSize=12.5, textColor=colors.HexColor("#0284c7"), spaceBefore=10, spaceAfter=6)
+    body_style = ParagraphStyle("PTBody", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#1e293b"), leading=13)
+    disc_style = ParagraphStyle("PTDisc", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#64748b"), leading=11)
+
+    story = []
+    patient_label = user_obj.email if (user_obj and user_obj.email) else user_id
+    mode_label = user_obj.mode if (user_obj and user_obj.mode) else "General Human"
+    story.append(Paragraph("PhysioTwin Clinical & Biomechanical Dossier", title_style))
+    story.append(Paragraph(
+        f"Patient: <b>{patient_label}</b> ({user_id}) &bull; Pathway: {mode_label} &bull; Generated: {datetime.datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+        sub_style,
+    ))
+
+    mobility = round(profile.mobility, 1) if profile and profile.mobility is not None else 0.0
+    stability = round(profile.stability, 1) if profile and profile.stability is not None else 0.0
+    quality = round(profile.movement_quality, 1) if profile and profile.movement_quality is not None else 0.0
+    cardio = round(profile.cardiovascular_efficiency, 1) if profile and profile.cardiovascular_efficiency is not None else 0.0
+    recovery = round(profile.recovery, 1) if profile and profile.recovery is not None else 0.0
+    reserve = round(profile.capability_reserve, 1) if profile and profile.capability_reserve is not None else 0.0
+
+    story.append(Paragraph("1. Capability Profile &amp; Injury Risk Summary", h2_style))
+    kpi_rows = [
+        ["Metric", "Score", "Metric", "Score"],
+        ["Capability Mark", f"{mark} / 1000", "Injury Risk", f"{risk_summary.get('risk_score', 0)}% ({risk_summary.get('risk_level', 'Low')})"],
+        ["Mobility (ROM)", f"{mobility}%", "Core Stability", f"{stability}%"],
+        ["Movement Quality", f"{quality}%", "Cardio Efficiency", f"{cardio}%"],
+        ["Recovery Index", f"{recovery}%", "Capability Reserve", f"{reserve}%"],
+    ]
+    kpi_table = Table(kpi_rows, colWidths=[125, 130, 125, 130])
+    kpi_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f172a")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.HexColor("#f8fafc"), colors.white]),
+        ("PADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(kpi_table)
+
+    factors = risk_summary.get("contributing_factors") or []
+    if factors:
+        story.append(Spacer(1, 6))
+        story.append(Paragraph("<b>Contributing Factors:</b> " + "; ".join(str(f) for f in factors[:5]), body_style))
+
+    story.append(Paragraph("2. Joint &amp; Zone Risk Distribution", h2_style))
+    zone_map = {}
+    if profile and profile.zone_risks:
+        try:
+            zone_map = json.loads(profile.zone_risks)
+        except Exception:
+            zone_map = {}
+    top_zones = sorted(
+        [(z, v) for z, v in zone_map.items() if v is not None and v > 0],
+        key=lambda x: x[1],
+        reverse=True,
+    )[:8]
+    if top_zones:
+        z_rows = [["Anatomical Zone", "Stress / Risk", "Severity"]]
+        for z, val in top_zones:
+            sev = "High" if val >= 65 else ("Moderate" if val >= 35 else "Low")
+            z_rows.append([z.replace("_", " ").title(), f"{int(round(val))}%", sev])
+        z_table = Table(z_rows, colWidths=[220, 145, 145])
+        z_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e293b")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(z_table)
+    else:
+        story.append(Paragraph("No elevated joint risk zones recorded.", body_style))
+
+    story.append(Paragraph("3. Markerless Kinematic Capture History", h2_style))
+    if sessions:
+        s_rows = [["Timestamp", "Movement Task", "ROM", "Symmetry", "Stability"]]
+        for s in sessions[:12]:
+            s_rows.append([
+                s.timestamp.strftime("%Y-%m-%d %H:%M") if s.timestamp else "-",
+                (s.task_type or "capture")[:28],
+                f"{round(s.rom or 0, 1)} deg",
+                f"{round((s.symmetry or 0) * 100, 1)}%",
+                f"{round((s.stability or 0) * 100, 1)}%",
+            ])
+        s_table = Table(s_rows, colWidths=[110, 160, 75, 82, 83])
+        s_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0284c7")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(s_table)
+    else:
+        story.append(Paragraph("No diagnostic captures recorded yet.", body_style))
+
+    story.append(Paragraph("4. Subjective Pain &amp; Medications", h2_style))
+    if pain_logs:
+        p_rows = [["Date", "Body Region", "Intensity (0-10)"]]
+        for p in pain_logs[:10]:
+            p_rows.append([
+                p.timestamp.strftime("%Y-%m-%d") if p.timestamp else "-",
+                (p.zone or "unspecified").replace("_", " ").title(),
+                f"{p.score}/10",
+            ])
+        p_table = Table(p_rows, colWidths=[150, 220, 140])
+        p_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#334155")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(p_table)
+    else:
+        story.append(Paragraph("No pain reports logged.", body_style))
+
+    if meds:
+        med_line = ", ".join(f"{m.name} ({m.dosage} {'- taken' if m.taken else '- pending'})" for m in meds[:8])
+        story.append(Spacer(1, 6))
+        story.append(Paragraph(f"<b>Active Regimen:</b> {med_line}", body_style))
+
+    story.append(Spacer(1, 16))
+    story.append(Paragraph(
+        "Clinical Disclaimer: Automatically generated from markerless computer-vision kinematics, self-reported symptoms, and wearable/workout telemetry. "
+        "Intended to augment, not replace, evaluation by a licensed physiotherapist or physician.",
+        disc_style,
+    ))
+
+    doc.build(story)
+    return buffer.getvalue()
+
+
 @app.get("/analytics/report/pdf/{user_id}")
-def get_printable_report(user_id: str, db: Session = Depends(get_db)):
-    from fastapi.responses import HTMLResponse
-    
+def get_printable_report(user_id: str, format: str = Query("pdf"), db: Session = Depends(get_db)):
+    user_obj = db.query(models.User).filter(models.User.user_id == user_id).first()
     profile = db.query(models.CapabilityProfile).filter(models.CapabilityProfile.user_id == user_id).order_by(models.CapabilityProfile.timestamp.desc()).first()
     sessions = db.query(models.VisionSession).filter(models.VisionSession.user_id == user_id).order_by(models.VisionSession.timestamp.desc()).all()
     pain_logs = db.query(models.PainLog).filter(models.PainLog.user_id == user_id).order_by(models.PainLog.timestamp.desc()).limit(10).all()
-    
+    meds = db.query(models.Medication).filter(models.Medication.user_id == user_id).all()
+
     mobility = profile.mobility if profile else 50
     stability = profile.stability if profile else 50
     quality = profile.movement_quality if profile else 50
     cardio = profile.cardiovascular_efficiency if profile else 50
     recovery = profile.recovery if profile else 50
     reserve = profile.capability_reserve if profile else 50
-    
+
     mark = 500
     if profile:
-        mark = int(round((mobility*0.2 + stability*0.25 + quality*0.2 + cardio*0.2 + recovery*0.15)*10))
+        mark = int(round((mobility * 0.2 + stability * 0.25 + quality * 0.2 + cardio * 0.2 + recovery * 0.15) * 10))
+
+    if format.lower() != "html":
+        risk_summary = compute_injury_risk(user_id, db)
+        pdf_bytes = _build_clinical_pdf_bytes(user_id, user_obj, profile, sessions, pain_logs, meds, risk_summary, mark)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="PhysioTwin_Clinical_Report_{user_id}.pdf"'},
+        )
         
     sessions_rows = ""
     for s in sessions:
@@ -2704,77 +3016,10 @@ def like_community_post(post_id: str, db: Session = Depends(get_db)):
 # MANUAL WORKOUT LOGGING
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class ExerciseEntry(BaseModel):
-    name: str
-    sets: int
-    reps: int
-    weight_kg: float = 0.0
-
-class WorkoutLogCreate(BaseModel):
-    name: str
-    duration_min: Optional[int] = None
-    notes: Optional[str] = None
-    exercises: Optional[List[ExerciseEntry]] = []
-    affected_zones: Optional[List[str]] = []
-    load_level: Optional[str] = "Medium"  # 'Low' | 'Medium' | 'High'
-
-@app.get("/workouts/{user_id}")
-def get_workouts(user_id: str, db: Session = Depends(get_db), limit: int = 50):
-    import json as _json
-    logs = db.query(models.WorkoutLog).filter(models.WorkoutLog.user_id == user_id)\
-        .order_by(models.WorkoutLog.timestamp.desc()).limit(limit).all()
-    return [
-        {"id": l.id, "name": l.name, "timestamp": l.timestamp.isoformat(),
-         "duration_min": l.duration_min, "notes": l.notes, "load_level": l.load_level,
-         "volume_kg": l.volume_kg,
-         "exercises": _json.loads(l.exercises_json) if l.exercises_json else [],
-         "affected_zones": _json.loads(l.affected_zones_json) if l.affected_zones_json else []}
-        for l in logs
-    ]
-
-@app.post("/workouts/log/{user_id}")
-def log_workout(user_id: str, payload: WorkoutLogCreate, db: Session = Depends(get_db)):
-    import json as _json
-    exercises_data = [e.dict() for e in (payload.exercises or [])]
-    total_volume = sum(e.sets * e.reps * e.weight_kg for e in (payload.exercises or []))
-    log = models.WorkoutLog(
-        user_id=user_id,
-        name=payload.name,
-        duration_min=payload.duration_min,
-        notes=payload.notes,
-        exercises_json=_json.dumps(exercises_data),
-        affected_zones_json=_json.dumps(payload.affected_zones or []),
-        volume_kg=round(total_volume, 2),
-        load_level=payload.load_level
-    )
-    db.add(log)
-    db.commit()
-    db.refresh(log)
-    return {"id": log.id, "name": log.name, "volume_kg": log.volume_kg, "timestamp": log.timestamp.isoformat()}
-
-@app.delete("/workouts/{log_id}")
-def delete_workout(log_id: str, db: Session = Depends(get_db)):
-    log = db.query(models.WorkoutLog).filter(models.WorkoutLog.id == log_id).first()
-    if not log:
-        raise HTTPException(status_code=404, detail="Workout not found")
-    db.delete(log)
-    db.commit()
-    return {"status": "deleted"}
-
-
 # ═══════════════════════════════════════════════════════════════════════════════
-# NUTRITIONIX LIVE NATURAL LANGUAGE & NUTRITION LOGGING
+# OPENFOODFACTS LIVE NUTRITION SEARCH & RAW LOG LIST
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class NutritionLogCreate(BaseModel):
-    text: Optional[str] = None
-    meal_name: Optional[str] = None
-    items: Optional[str] = None
-    calories: Optional[int] = None
-    protein_g: Optional[float] = None
-    carbs_g: Optional[float] = None
-    fat_g: Optional[float] = None
-    micros: Optional[dict] = None
 
 @app.get("/nutrition/search")
 def search_nutrition_foods(q: str):
@@ -2785,11 +3030,11 @@ def search_nutrition_foods(q: str):
     import urllib.request
     import urllib.parse
     import json
-    
+
     query = q.strip()
     if not query:
         return []
-        
+
     try:
         url = f"https://world.openfoodfacts.org/cgi/search.pl?search_terms={urllib.parse.quote(query)}&search_simple=1&action=process&json=1&page_size=12"
         req = urllib.request.Request(url, headers={"User-Agent": "PhysioTwin-App/1.0 (contact: support@physiotwin.local)"})
@@ -2802,7 +3047,7 @@ def search_nutrition_foods(q: str):
                 if not name:
                     continue
                 nutriments = p.get("nutriments", {})
-                kcal = nutriments.get("energy-kcal_100g") or nutriments.get("energy-kcal") or nutriments.get("energy_100g", 0) / 4.184
+                kcal = nutriments.get("energy-kcal_100g") or nutriments.get("energy-kcal") or (nutriments.get("energy_100g", 0) or 0) / 4.184
                 protein = nutriments.get("proteins_100g") or nutriments.get("proteins", 0)
                 carbs = nutriments.get("carbohydrates_100g") or nutriments.get("carbohydrates", 0)
                 fat = nutriments.get("fat_100g") or nutriments.get("fat", 0)
@@ -2814,14 +3059,13 @@ def search_nutrition_foods(q: str):
                     "protein_g_100g": round(float(protein or 0), 1),
                     "carbs_g_100g": round(float(carbs or 0), 1),
                     "fat_g_100g": round(float(fat or 0), 1),
-                    "image": p.get("image_front_small_url") or p.get("image_thumb_url")
+                    "image": p.get("image_front_small_url") or p.get("image_thumb_url"),
                 })
             if results:
                 return results
     except Exception as e:
         print(f"OpenFoodFacts search warning: {e}")
-        
-    # Standard fallback library for instant reliable searches
+
     common_foods = [
         {"id": "c1", "name": "Chicken Breast (Cooked, Skinless)", "brand": "Whole Food", "calories_per_100g": 165, "protein_g_100g": 31.0, "carbs_g_100g": 0.0, "fat_g_100g": 3.6},
         {"id": "c2", "name": "Eggs (Large, Whole Boiled)", "brand": "Whole Food", "calories_per_100g": 155, "protein_g_100g": 13.0, "carbs_g_100g": 1.1, "fat_g_100g": 11.0},
@@ -2840,179 +3084,37 @@ def search_nutrition_foods(q: str):
     matches = [f for f in common_foods if q_lower in f["name"].lower() or q_lower in f["brand"].lower()]
     return matches or common_foods[:6]
 
+
 @app.get("/nutrition/{user_id}")
 def get_nutrition(user_id: str, db: Session = Depends(get_db), days: int = 7):
     since = datetime.datetime.utcnow() - datetime.timedelta(days=days)
     logs = db.query(models.NutritionLog).filter(
         models.NutritionLog.user_id == user_id,
-        models.NutritionLog.timestamp >= since
-    ).order_by(models.NutritionLog.timestamp.desc()).all()
-    return [
-        {"id": l.id, "meal_name": l.meal_name, "items": l.items, "timestamp": l.timestamp.isoformat(),
-         "calories": l.calories, "protein_g": l.protein_g, "carbs_g": l.carbs_g, "fat_g": l.fat_g}
-        for l in logs
-    ]
-
-@app.post("/nutrition/log/{user_id}")
-def log_nutrition(user_id: str, payload: NutritionLogCreate, db: Session = Depends(get_db)):
-    nutri_client = NutritionixClient()
-    
-    if payload.text and payload.text.strip():
-        success, parsed, note = nutri_client.parse_natural_nutrition(payload.text)
-        meal_name = payload.meal_name or "Logged Meal"
-        items_desc = parsed.get("items_description") or payload.text
-        cal = parsed.get("calories", 0)
-        prot = parsed.get("protein_g", 0.0)
-        carbs = parsed.get("carbs_g", 0.0)
-        fat = parsed.get("fat_g", 0.0)
-        micros_json = json.dumps(parsed.get("micronutrients", {}))
-        raw_json = json.dumps(parsed.get("raw_foods", []))
-    else:
-        meal_name = payload.meal_name or "Logged Meal"
-        items_desc = payload.items or f"{payload.protein_g or 0}g protein meal"
-        cal = payload.calories or 0
-        prot = payload.protein_g or 0.0
-        carbs = payload.carbs_g or 0.0
-        fat = payload.fat_g or 0.0
-        micros_json = json.dumps(payload.micros or {})
-        raw_json = None
-        note = None
-
-    log = models.NutritionLog(
-        user_id=user_id,
-        meal_name=meal_name,
-        items=items_desc,
-        calories=cal,
-        protein_g=prot,
-        carbs_g=carbs,
-        fat_g=fat,
-        micros_json=micros_json,
-        raw_data=raw_json,
-        timestamp=datetime.datetime.utcnow()
-    )
-    db.add(log)
-    db.commit()
-    db.refresh(log)
-    
-    return {
-        "id": log.id,
-        "meal_name": log.meal_name,
-        "items": log.items,
-        "calories": log.calories,
-        "protein_g": log.protein_g,
-        "carbs_g": log.carbs_g,
-        "fat_g": log.fat_g,
-        "timestamp": log.timestamp.isoformat(),
-        "note": note
-    }
-
-@app.get("/nutrition/daily/{user_id}")
-def get_daily_nutrition(user_id: str, date: Optional[str] = None, db: Session = Depends(get_db)):
-    if date:
-        try:
-            target_date = datetime.datetime.strptime(date, "%Y-%m-%d").date()
-        except Exception:
-            target_date = datetime.datetime.utcnow().date()
-    else:
-        target_date = datetime.datetime.utcnow().date()
-        
-    start_dt = datetime.datetime.combine(target_date, datetime.time.min)
-    end_dt = datetime.datetime.combine(target_date, datetime.time.max)
-    
-    logs = db.query(models.NutritionLog).filter(
-        models.NutritionLog.user_id == user_id,
-        models.NutritionLog.timestamp >= start_dt,
-        models.NutritionLog.timestamp <= end_dt
-    ).order_by(models.NutritionLog.timestamp.asc()).all()
-    
-    total_cal = sum(l.calories or 0 for l in logs)
-    total_p = sum(l.protein_g or 0.0 for l in logs)
-    total_c = sum(l.carbs_g or 0.0 for l in logs)
-    total_f = sum(l.fat_g or 0.0 for l in logs)
-    
-    # Aggregate micronutrients
-    micros = {k: 0.0 for k in RDA_TARGETS.keys()}
+        models.NutritionLog.logged_at >= since,
+    ).order_by(models.NutritionLog.logged_at.desc()).all()
+    results = []
     for l in logs:
-        if l.micros_json:
+        items_desc = l.food_name or ""
+        if l.items_json:
             try:
-                m_data = json.loads(l.micros_json)
-                for k in micros:
-                    micros[k] += float(m_data.get(k, 0.0))
+                parsed_items = json.loads(l.items_json)
+                if isinstance(parsed_items, list):
+                    items_desc = ", ".join(it.get("name", "") for it in parsed_items if isinstance(it, dict) and it.get("name"))
             except Exception:
                 pass
-                
-    micro_percentages = {
-        "iron_pct": min(100, round((micros["iron_mg"] / RDA_TARGETS["iron_mg"]) * 100)),
-        "calcium_pct": min(100, round((micros["calcium_mg"] / RDA_TARGETS["calcium_mg"]) * 100)),
-        "magnesium_pct": min(100, round((micros["magnesium_mg"] / RDA_TARGETS["magnesium_mg"]) * 100)),
-        "potassium_pct": min(100, round((micros["potassium_mg"] / RDA_TARGETS["potassium_mg"]) * 100)),
-        "vitamin_d_pct": min(100, round((micros["vitamin_d_iu"] / RDA_TARGETS["vitamin_d_iu"]) * 100)),
-        "vitamin_b12_pct": min(100, round((micros["vitamin_b12_mcg"] / RDA_TARGETS["vitamin_b12_mcg"]) * 100)),
-        "zinc_pct": min(100, round((micros["zinc_mg"] / RDA_TARGETS["zinc_mg"]) * 100))
-    }
-    
-    meals = [
-        {
+        ts = l.logged_at or l.timestamp
+        results.append({
             "id": l.id,
-            "name": l.meal_name or "Meal",
-            "items": l.items,
-            "calories": l.calories or 0,
-            "protein": round(l.protein_g or 0.0, 1),
-            "carbs": round(l.carbs_g or 0.0, 1),
-            "fat": round(l.fat_g or 0.0, 1),
-            "time": l.timestamp.strftime("%I:%M %p")
-        }
-        for l in logs
-    ]
-    
-    return {
-        "date": target_date.strftime("%Y-%m-%d"),
-        "day": target_date.strftime("%a"),
-        "calories": total_cal,
-        "protein": round(total_p, 1),
-        "carbs": round(total_c, 1),
-        "fat": round(total_f, 1),
-        "water_ml": 2800 if total_cal > 0 else 0,
-        "meals": meals,
-        "micronutrients": micro_percentages,
-        "raw_micronutrients": micros
-    }
-
-@app.get("/nutrition/week/{user_id}")
-def get_weekly_nutrition_rollup(user_id: str, db: Session = Depends(get_db)):
-    now = datetime.datetime.utcnow().date()
-    days_list = []
-    
-    for offset in range(6, -1, -1):
-        d = now - datetime.timedelta(days=offset)
-        d_str = d.strftime("%Y-%m-%d")
-        day_data = get_daily_nutrition(user_id, date=d_str, db=db)
-        days_list.append(day_data)
-        
-    logged_days = [d for d in days_list if d["calories"] > 0 or d["protein"] > 0]
-    avg_cal = round(sum(d["calories"] for d in logged_days) / len(logged_days)) if logged_days else 0
-    avg_prot = round(sum(d["protein"] for d in logged_days) / len(logged_days), 1) if logged_days else 0.0
-    days_hit = sum(1 for d in logged_days if d["protein"] >= 140)
-    
-    return {
-        "nutrition": days_list,
-        "weekly_summary": {
-            "avg_calories": avg_cal,
-            "avg_protein": avg_prot,
-            "tracked_days": len(logged_days),
-            "caloric_balance": f"{'+' if avg_cal >= 2400 else ''}{avg_cal - 2400} kcal/day target" if avg_cal > 0 else "No logs yet",
-            "protein_target_hit": f"{days_hit} of 7 days (>=140g)" if logged_days else "0 of 7 days logged"
-        }
-    }
-
-@app.delete("/nutrition/{log_id}")
-def delete_nutrition(log_id: str, db: Session = Depends(get_db)):
-    log = db.query(models.NutritionLog).filter(models.NutritionLog.id == log_id).first()
-    if not log:
-        raise HTTPException(status_code=404, detail="Nutrition log not found")
-    db.delete(log)
-    db.commit()
-    return {"status": "deleted"}
+            "meal_name": l.meal_name or l.meal_type,
+            "meal_type": l.meal_type,
+            "items": items_desc,
+            "timestamp": ts.isoformat() if ts else None,
+            "calories": l.calories,
+            "protein_g": l.protein_g,
+            "carbs_g": l.carbs_g,
+            "fat_g": l.fat_g,
+        })
+    return results
 
 @app.post("/nutrition/seed-week/{user_id}")
 def seed_nutrition_week(user_id: str, db: Session = Depends(get_db)):
@@ -3061,17 +3163,42 @@ def seed_nutrition_week(user_id: str, db: Session = Depends(get_db)):
                 "zinc_mg": round(m["protein"] * 0.06, 1)
             }
             log_item = models.NutritionLog(
+                id=f"nut_{uuid.uuid4().hex[:12]}",
                 user_id=user_id,
                 meal_name=f"{d['day']} {m['name']}",
-                items=m['items'],
+                meal_type=m['name'],
+                food_name=m['items'][:120],
+                items_json=json.dumps([{
+                    "name": m['items'],
+                    "portion_g": 250.0,
+                    "calories": m['calories'],
+                    "protein_g": m['protein'],
+                    "carbs_g": m['carbs'],
+                    "fat_g": m['fat'],
+                }]),
                 calories=m['calories'],
                 protein_g=m['protein'],
                 carbs_g=m['carbs'],
                 fat_g=m['fat'],
                 micros_json=json.dumps(m_micros),
+                logged_at=dt,
                 timestamp=dt
             )
             db.add(log_item)
+
+        existing_water = db.query(models.WaterLog).filter(
+            models.WaterLog.user_id == user_id,
+            models.WaterLog.date == dt_str,
+        ).first()
+        if existing_water:
+            existing_water.amount_ml = d["water"]
+        else:
+            db.add(models.WaterLog(
+                id=f"wat_{uuid.uuid4().hex[:12]}",
+                user_id=user_id,
+                date=dt_str,
+                amount_ml=d["water"],
+            ))
             
         formatted_nutrition.append({
             "day": d["day"],
@@ -3347,6 +3474,7 @@ def submit_readiness_survey(user_id: str, payload: ReadinessSurveyCreate, db: Se
     db.add(k_rec)
     
     db.commit()
+    _safe_recompute_profile(user_id, db)
     return {"status": "success", "id": survey.id}
 
 
@@ -4945,7 +5073,6 @@ class CounterfactualSimulationRequest(BaseModel):
     target_limb: Optional[str] = "full_body"
 
 @app.post("/analytics/simulate")
-@app.post("/analytics/simulate/{user_id}")
 def run_counterfactual_simulation(payload: CounterfactualSimulationRequest, user_id: Optional[str] = None, db: Session = Depends(get_db)):
     uid = user_id or payload.user_id or "demo_user"
     return analytics.simulate_counterfactual(
@@ -4961,6 +5088,151 @@ def run_counterfactual_simulation(payload: CounterfactualSimulationRequest, user
         target_limb=payload.target_limb or "full_body",
         db=db
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# STRAIN SORENESS & REHAB PROGRAM ADHERENCE PERSISTENCE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class MuscleSorenessPayload(BaseModel):
+    zone_scores: Dict[str, int] = {}
+    session_rpe: int = 6
+    notes: Optional[str] = None
+
+
+@app.get("/strain/soreness/{user_id}")
+def get_muscle_soreness(user_id: str, db: Session = Depends(get_db)):
+    note = db.query(models.TwinNote).filter(
+        models.TwinNote.user_id == user_id,
+        models.TwinNote.type == "muscle_soreness",
+    ).order_by(models.TwinNote.timestamp.desc()).first()
+    if not note:
+        return {"zone_scores": {}, "session_rpe": 6, "notes": None, "updated_at": None}
+    try:
+        parsed = json.loads(note.content)
+        return {
+            "zone_scores": parsed.get("zone_scores", {}),
+            "session_rpe": parsed.get("session_rpe", 6),
+            "notes": parsed.get("notes"),
+            "updated_at": note.timestamp.isoformat() if note.timestamp else None,
+        }
+    except Exception:
+        return {"zone_scores": {}, "session_rpe": 6, "notes": None, "updated_at": None}
+
+
+@app.post("/strain/soreness/{user_id}")
+def save_muscle_soreness(user_id: str, payload: MuscleSorenessPayload, db: Session = Depends(get_db)):
+    clean_zones = {
+        str(k): max(0, min(10, int(v)))
+        for k, v in (payload.zone_scores or {}).items()
+        if isinstance(v, (int, float))
+    }
+    clean_rpe = max(1, min(10, int(payload.session_rpe or 6)))
+    stored = json.dumps({
+        "zone_scores": clean_zones,
+        "session_rpe": clean_rpe,
+        "notes": payload.notes,
+    })
+    note = models.TwinNote(user_id=user_id, type="muscle_soreness", content=stored)
+    db.add(note)
+    db.commit()
+    db.refresh(note)
+    _safe_recompute_profile(user_id, db)
+    return {
+        "status": "success",
+        "zone_scores": clean_zones,
+        "session_rpe": clean_rpe,
+        "updated_at": note.timestamp.isoformat() if note.timestamp else None,
+    }
+
+
+class ProgramProgressPayload(BaseModel):
+    program_title: Optional[str] = None
+    program_json: Optional[Dict[str, Any]] = None
+    completed_tasks: Dict[str, bool] = {}
+
+
+@app.get("/programs/progress/{user_id}")
+def get_program_progress(user_id: str, db: Session = Depends(get_db)):
+    note = db.query(models.TwinNote).filter(
+        models.TwinNote.user_id == user_id,
+        models.TwinNote.type == "program_progress",
+    ).order_by(models.TwinNote.timestamp.desc()).first()
+    if not note:
+        return {"program_title": None, "program_json": None, "completed_tasks": {}, "adherence_pct": 0.0, "updated_at": None}
+    try:
+        data = json.loads(note.content)
+        completed = data.get("completed_tasks", {})
+        prog = data.get("program_json")
+        total_tasks = 0
+        if isinstance(prog, dict):
+            for w in prog.get("weeks", []):
+                if isinstance(w, dict):
+                    total_tasks += len(w.get("tasks", []))
+        done_count = sum(1 for v in completed.values() if v)
+        adherence = round((done_count / total_tasks) * 100.0, 1) if total_tasks > 0 else 0.0
+        return {
+            "program_title": data.get("program_title"),
+            "program_json": prog,
+            "completed_tasks": completed,
+            "adherence_pct": adherence,
+            "updated_at": note.timestamp.isoformat() if note.timestamp else None,
+        }
+    except Exception:
+        return {"program_title": None, "program_json": None, "completed_tasks": {}, "adherence_pct": 0.0, "updated_at": None}
+
+
+@app.post("/programs/progress/{user_id}")
+def save_program_progress(user_id: str, payload: ProgramProgressPayload, db: Session = Depends(get_db)):
+    existing = db.query(models.TwinNote).filter(
+        models.TwinNote.user_id == user_id,
+        models.TwinNote.type == "program_progress",
+    ).order_by(models.TwinNote.timestamp.desc()).first()
+
+    prev_prog = None
+    prev_title = None
+    if existing:
+        try:
+            old_data = json.loads(existing.content)
+            prev_prog = old_data.get("program_json")
+            prev_title = old_data.get("program_title")
+        except Exception:
+            pass
+
+    final_prog = payload.program_json if payload.program_json is not None else prev_prog
+    final_title = payload.program_title if payload.program_title is not None else prev_title
+    clean_tasks = {str(k): bool(v) for k, v in (payload.completed_tasks or {}).items()}
+    total_tasks = 0
+    if isinstance(final_prog, dict):
+        for w in final_prog.get("weeks", []):
+            if isinstance(w, dict):
+                total_tasks += len(w.get("tasks", []))
+    done_count = sum(1 for v in clean_tasks.values() if v)
+    adherence = round((done_count / total_tasks) * 100.0, 1) if total_tasks > 0 else 0.0
+
+    content = json.dumps({
+        "program_title": final_title,
+        "program_json": final_prog,
+        "completed_tasks": clean_tasks,
+    })
+
+    if existing:
+        existing.content = content
+        existing.timestamp = datetime.datetime.utcnow()
+        note = existing
+    else:
+        note = models.TwinNote(user_id=user_id, type="program_progress", content=content)
+        db.add(note)
+
+    db.commit()
+    db.refresh(note)
+    return {
+        "status": "success",
+        "completed_tasks": clean_tasks,
+        "adherence_pct": adherence,
+        "updated_at": note.timestamp.isoformat() if note.timestamp else None,
+    }
 
 # ── Legacy clinic roster: now protected by role check (keeps old admin_key for backward compat)
 

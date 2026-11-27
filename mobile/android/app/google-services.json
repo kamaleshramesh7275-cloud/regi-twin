@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "158804021487",
+    "project_id": "physiotwin-1ab6f",
+    "storage_bucket": "physiotwin-1ab6f.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:158804021487:android:5ef02f793418715dec0b1a",
+        "android_client_info": {
+          "package_name": "in.regitwin"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "158804021487-4rcklicpo1s2femmb9h2qj4s4umr1prq.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBnsGqFAxhYVzSYLKhX9S353vldBXd_AQc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "158804021487-4rcklicpo1s2femmb9h2qj4s4umr1prq.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -120,9 +120,12 @@ def compute_capability_profile(user_id: str, db: Session):
         
         # Trend data from chronological sessions
         for i, s in enumerate(sessions[-30:]):
+            ref_max = 180.0 if (s.task_type or "").lower() in ("standing-posture", "static-image-posture") else 120.0
+            norm_mob = min(100.0, max(0.0, (float(s.rom) / ref_max) * 100.0)) if s.rom else 0.0
             trend_data.append({
                 "name": s.timestamp.strftime('%m-%d'),
-                "mobility": round(s.rom, 1) if s.rom else 0.0,
+                "mobility": round(norm_mob, 1),
+                "raw_rom_deg": round(s.rom, 1) if s.rom else 0.0,
                 "stability": round(s.stability * 100, 1) if s.stability else 0.0,
                 "quality": round(s.symmetry * 100, 1) if s.symmetry else 0.0,
                 "recovery": 0.0,
@@ -196,7 +199,11 @@ def compute_capability_profile(user_id: str, db: Session):
         # No sessions = empty trend data
         trend_data = []
 
-    # Integrate External Apps (Hevy/HealthifyMe)
+    # Integrate External Apps + Native Wearables, Workouts, Nutrition, Pain, Soreness & Readiness
+    now_dt = datetime.datetime.utcnow()
+    recovery_signals = []
+    reserve_base = 65.0
+
     ext_apps = db.query(models.ExternalAppSession).filter(models.ExternalAppSession.user_id == user_id).order_by(models.ExternalAppSession.timestamp.desc()).all()
     if ext_apps:
         heavy_workouts = 0
@@ -211,13 +218,89 @@ def compute_capability_profile(user_id: str, db: Session):
                     protein_status = data.get("nutrition", {}).get("protein", "")
                     if "High" in protein_status or "Optimal" in protein_status:
                         total_protein += 1
-            except:
+            except Exception:
                 pass
-        
-        # Adjust recovery and reserve based on external data
-        recovery = max(0.0, min(100.0, 88.0 - (heavy_workouts * 5) + (total_protein * 3)))
-        reserve = max(0.0, min(100.0, 55.0 - (heavy_workouts * 3) + (total_protein * 2)))
-        
+        recovery_signals.append(max(0.0, min(100.0, 88.0 - (heavy_workouts * 5) + (total_protein * 3))))
+        reserve_base = max(15.0, min(100.0, 58.0 - (heavy_workouts * 3) + (total_protein * 2)))
+
+    # Native Wearables (Sleep, HRV, Readiness)
+    recent_wearables = db.query(models.WearableSession).filter(
+        models.WearableSession.user_id == user_id
+    ).order_by(models.WearableSession.timestamp.desc()).limit(7).all()
+    if recent_wearables:
+        sleep_hrs = [w.sleep_hours for w in recent_wearables if w.sleep_hours]
+        hrvs = [w.hrv for w in recent_wearables if w.hrv]
+        w_ready = [w.readiness_score for w in recent_wearables if w.readiness_score is not None]
+        if sleep_hrs:
+            recovery_signals.append(min(100.0, max(20.0, (statistics.mean(sleep_hrs) / 8.0) * 90.0)))
+        if hrvs:
+            recovery_signals.append(min(100.0, max(25.0, statistics.mean(hrvs) * 1.1)))
+        if w_ready:
+            recovery_signals.append(float(statistics.mean(w_ready)))
+
+    # Native Nutrition (48h protein recovery bonus)
+    recent_nut = db.query(models.NutritionLog).filter(
+        models.NutritionLog.user_id == user_id,
+        models.NutritionLog.logged_at >= now_dt - datetime.timedelta(days=2)
+    ).all()
+    if recent_nut:
+        prot_sum = sum(n.protein_g or 0.0 for n in recent_nut) / 2.0
+        nut_boost = min(18.0, (prot_sum / 140.0) * 15.0)
+        reserve_base = min(100.0, reserve_base + nut_boost)
+        recovery_signals.append(min(100.0, 62.0 + nut_boost * 1.5))
+
+    # Native Workouts (acute 48h tonnage fatigue drain)
+    recent_workouts = db.query(models.Workout).filter(
+        models.Workout.user_id == user_id,
+        models.Workout.is_completed == 1,
+        models.Workout.date >= now_dt - datetime.timedelta(days=2)
+    ).all()
+    if recent_workouts:
+        acute_tonnage = sum(w.total_volume_kg or 0.0 for w in recent_workouts)
+        fatigue_penalty = min(22.0, acute_tonnage / 900.0)
+        recovery_signals.append(max(25.0, 86.0 - fatigue_penalty))
+        reserve_base = max(15.0, reserve_base - fatigue_penalty * 0.6)
+
+    # Muscle Soreness Matrix (stored in TwinNote(type="muscle_soreness"))
+    soreness_note = db.query(models.TwinNote).filter(
+        models.TwinNote.user_id == user_id,
+        models.TwinNote.type == "muscle_soreness"
+    ).order_by(models.TwinNote.timestamp.desc()).first()
+    if soreness_note and soreness_note.content:
+        try:
+            s_data = json.loads(soreness_note.content)
+            zone_scores = s_data.get("zone_scores", {})
+            if isinstance(zone_scores, dict) and zone_scores:
+                avg_sore = sum(float(v) for v in zone_scores.values()) / len(zone_scores)
+                recovery_signals.append(max(20.0, 100.0 - avg_sore * 7.5))
+                for z_key, s_val in zone_scores.items():
+                    norm_z = z_key.lower().replace(" ", "_")
+                    if norm_z in zone_risks:
+                        zone_risks[norm_z] = min(100, max(zone_risks[norm_z] or 0, int(float(s_val) * 9)))
+                        if zone_confidence[norm_z] == "none":
+                            zone_confidence[norm_z] = "medium"
+        except Exception:
+            pass
+
+    # Latest RESTQ / Readiness Survey
+    latest_survey = db.query(models.ReadinessSurvey).filter(
+        models.ReadinessSurvey.user_id == user_id
+    ).order_by(models.ReadinessSurvey.timestamp.desc()).first()
+    if latest_survey:
+        survey_score = (
+            (latest_survey.physical_recovery or 70) * 0.45 +
+            (latest_survey.well_being or 70) * 0.35 +
+            (100 - min(100, latest_survey.fatigue or 30)) * 0.20
+        )
+        recovery_signals.append(max(15.0, min(100.0, survey_score)))
+
+    if recovery_signals:
+        recovery = max(10.0, min(100.0, statistics.mean(recovery_signals)))
+        reserve = max(10.0, min(100.0, (reserve_base * 0.55) + (recovery * 0.45)))
+    elif session_count > 0:
+        recovery = 65.0
+        reserve = 60.0
+
     if trend_data:
         trend_data[-1]["recovery"] = round(recovery, 1)
         trend_data[-1]["reserve"] = round(reserve, 1)
@@ -290,6 +373,20 @@ def generate_weekly_letter(user_id: str, db: Session):
     If stability is below 60, mention that we've noticed a persistent deterioration in stability over the last few sessions, likely driven by postural sway, and suggest focusing on ankle mobility.
     """
 
+    fallback_letter = (
+        f"Your Digital Twin Capability Summary: Mobility {profile.mobility or 0:.1f}%, "
+        f"Core Stability {profile.stability or 0:.1f}%, Movement Quality {profile.movement_quality or 0:.1f}%, "
+        f"Cardio Efficiency {profile.cardiovascular_efficiency or 0:.1f}%, and Recovery {profile.recovery or 0:.1f}%. "
+        + (
+            "Stability has dipped below 60% recently — prioritize controlled ankle dorsiflexion and single-leg proprioceptive holds."
+            if (profile.stability or 0) < 60
+            else "Maintain controlled eccentric tempo and balanced hydration + protein intake to keep climbing steadily."
+        )
+    )
+
+    if not GROQ_API_KEY:
+        return fallback_letter
+
     try:
         client = Groq(api_key=GROQ_API_KEY)
         chat_completion = client.chat.completions.create(
@@ -310,7 +407,7 @@ def generate_weekly_letter(user_id: str, db: Session):
         return content
     except Exception as e:
         print(f"LLM Error: {e}")
-        return "Your digital twin is currently analyzing your data. Check back later for your weekly summary."
+        return fallback_letter
 
 def generate_deep_insights(user_id: str, db: Session):
     sessions = db.query(models.VisionSession).filter(models.VisionSession.user_id == user_id).order_by(models.VisionSession.timestamp.desc()).limit(10).all()
@@ -469,20 +566,8 @@ Provide exactly 3 targeted corrective exercises formatted as:
 - **Rationale:** Why this exercise is selected based on the detected parameters.
 """
 
-    report_text = ""
-    try:
-        client = Groq(api_key=GROQ_API_KEY)
-        chat_completion = client.chat.completions.create(
-            messages=[{"role": "user", "content": prompt}],
-            model="groq/compound-mini",
-            temperature=0.35,
-            max_tokens=950
-        )
-        report_text = chat_completion.choices[0].message.content
-    except Exception as e:
-        print(f"LLM Error: {e}")
-        report_text = f"""## Biomechanical Summary
-Your movement assessment demonstrates a **Bilateral Symmetry** of **{metrics['bilateral_symmetry']}** with a peak Ground Reaction Force (GRF) of **{metrics['ground_reaction_force_bw']}** ({metrics['ground_reaction_force_n']}). Spine segmental alignment indicates an L4-L5 lumbar flexion of **{metrics['spine_lumbar_flexion']}**. Overall motion quality is strong, with targeted opportunities to improve rotational stability.
+    fallback_report = f"""## Biomechanical Summary
+Your {latest_task} assessment demonstrates a **Bilateral Symmetry** of **{metrics['bilateral_symmetry']}** with a peak Ground Reaction Force (GRF) of **{metrics['ground_reaction_force_bw']}** ({metrics['ground_reaction_force_n']}). Spine segmental alignment indicates an L4-L5 lumbar flexion of **{metrics['spine_lumbar_flexion']}**. Overall motion quality is strong, with targeted opportunities to improve rotational stability.
 
 ---
 
@@ -504,6 +589,23 @@ Your movement assessment demonstrates a **Bilateral Symmetry** of **{metrics['bi
 - **Single-Leg Terminal Knee Extensions** — 3 × 12 per side, 2-sec hold. **Target:** VMO activation. **Rationale:** Controls valgus velocity ({metrics['valgus_velocity']}) during single-leg weight bearing.
 - **Pallof Press with Anti-Rotation** — 3 × 10 per side, 3-sec pause. **Target:** Transverse abdominis & internal obliques. **Rationale:** Stabilizes thoracolumbar curvature ({metrics['spine_thoracolumbar']}).
 - **Goblet Tempo Squats** — 3 × 8, 3-1-1 tempo. **Target:** Gluteus maximus & core braced posture. **Rationale:** Improves GRF distribution ({metrics['ground_reaction_force_bw']}) and reduces fatigue decay."""
+
+    if not GROQ_API_KEY:
+        return {"insights": fallback_report, "metrics": metrics}
+
+    report_text = ""
+    try:
+        client = Groq(api_key=GROQ_API_KEY)
+        chat_completion = client.chat.completions.create(
+            messages=[{"role": "user", "content": prompt}],
+            model="groq/compound-mini",
+            temperature=0.35,
+            max_tokens=950
+        )
+        report_text = chat_completion.choices[0].message.content
+    except Exception as e:
+        print(f"LLM Error: {e}")
+        report_text = fallback_report
 
     return {
         "insights": report_text,
@@ -547,6 +649,16 @@ def chat_with_twin(user_id: str, messages_history: list[dict], db: Session):
     for msg in messages_history:
         api_messages.append({"role": msg["role"], "content": msg["content"]})
         
+    if not GROQ_API_KEY:
+        if profile:
+            return (
+                f"Based on your current Digital Twin snapshot — Mobility {profile.mobility or 0:.1f}%, "
+                f"Stability {profile.stability or 0:.1f}%, Movement Quality {profile.movement_quality or 0:.1f}%, "
+                f"Recovery {profile.recovery or 0:.1f}%, Reserve {profile.capability_reserve or 0:.1f}% — "
+                "prioritize controlled unilateral stability (step-downs, clamshells) and 7–8h sleep before pushing heavy load."
+            )
+        return "Record a live posture/movement scan or sync wearable vitals first so I can personalize guidance to your kinematics."
+
     try:
         client = Groq(api_key=GROQ_API_KEY)
         chat_completion = client.chat.completions.create(
@@ -559,14 +671,12 @@ def chat_with_twin(user_id: str, messages_history: list[dict], db: Session):
     except Exception as e:
         err_str = str(e)
         print(f"LLM Error: {err_str}")
-        if "401" in err_str or "invalid_api_key" in err_str or "Authentication" in err_str:
-            return "⚠️ The AI Twin is temporarily unavailable — the LLM API key needs to be refreshed. Please contact your administrator."
-        elif "429" in err_str or "rate_limit" in err_str:
-            return "⏳ The AI Twin is receiving too many requests right now. Please wait a moment and try again."
-        elif "503" in err_str or "unavailable" in err_str.lower():
-            return "🔌 The AI Twin's language model service is temporarily down. Please try again in a few minutes."
-        else:
-            return "❌ The AI Twin encountered an unexpected error. Please try again."
+        if profile:
+            return (
+                f"Live LLM unavailable right now, but from your latest profile (Mobility {profile.mobility or 0:.1f}%, "
+                f"Stability {profile.stability or 0:.1f}%, Recovery {profile.recovery or 0:.1f}%): focus on controlled eccentric knee alignment and adequate protein."
+            )
+        return "Record a capture or log vitals to unlock offline personalized guidance."
 
 def simulate_activity(user_id: str, activity_type: str, duration_mins: int, intensity: str, db: Session):
     # Fetch current profile
@@ -739,12 +849,27 @@ def compute_injury_risk(user_id: str, db: Session) -> dict:
         .filter(models.WearableSession.user_id == user_id,
                 models.WearableSession.timestamp >= now - datetime.timedelta(days=7)).all()
 
-    acute_vol = sum([s.rom or 100 for s in acute_sessions]) if acute_sessions else 300
-    chronic_vol = (sum([s.rom or 100 for s in chronic_sessions]) / 4.0) if chronic_sessions else 250
+    acute_workouts = db.query(models.Workout)\
+        .filter(models.Workout.user_id == user_id,
+                models.Workout.is_completed == 1,
+                models.Workout.date >= now - datetime.timedelta(days=7)).all()
+    chronic_workouts = db.query(models.Workout)\
+        .filter(models.Workout.user_id == user_id,
+                models.Workout.is_completed == 1,
+                models.Workout.date >= now - datetime.timedelta(days=28)).all()
+    latest_survey = db.query(models.ReadinessSurvey)\
+        .filter(models.ReadinessSurvey.user_id == user_id)\
+        .order_by(models.ReadinessSurvey.timestamp.desc()).first()
+
+    acute_workout_load = sum([(w.total_volume_kg or ((w.duration_seconds or 1800) / 60.0) * 10.0) / 100.0 for w in acute_workouts])
+    chronic_workout_load = sum([(w.total_volume_kg or ((w.duration_seconds or 1800) / 60.0) * 10.0) / 100.0 for w in chronic_workouts]) / 4.0
+
+    acute_vol = (sum([s.rom or 100 for s in acute_sessions]) if acute_sessions else (0 if acute_workout_load > 0 else 250)) + acute_workout_load
+    chronic_vol = (sum([s.rom or 100 for s in chronic_sessions]) / 4.0 if chronic_sessions else (0 if chronic_workout_load > 0 else 250)) + chronic_workout_load
     acwr = acute_vol / max(1.0, chronic_vol)
     acwr_risk = min(100, max(0, (acwr - 0.8) / (1.5 - 0.8) * 100)) if acwr > 0.8 else 0
 
-    has_activity = bool(acute_sessions or chronic_sessions or recent_pain or tsk or recent_vs or recent_wearable)
+    has_activity = bool(acute_sessions or chronic_sessions or acute_workouts or chronic_workouts or recent_pain or tsk or latest_survey or recent_vs or recent_wearable)
     if not has_activity:
         return {
             "risk_score": 0,
@@ -755,35 +880,22 @@ def compute_injury_risk(user_id: str, db: Session) -> dict:
         }
 
     # ── 2. Pain Score Component (25%) ─────────────────────────────────────────
-    recent_pain = db.query(models.PainLog)\
-        .filter(models.PainLog.user_id == user_id,
-                models.PainLog.timestamp >= now - datetime.timedelta(days=7)).all()
-    avg_pain = statistics.mean([p.score for p in recent_pain]) if recent_pain else 0
+    pain_scores = [p.score for p in recent_pain if p.score is not None]
+    avg_pain = statistics.mean(pain_scores) if pain_scores else 0.0
     pain_risk = (avg_pain / 10.0) * 100  # normalize 0-10 to 0-100
 
     # ── 3. Kinesiophobia Component (15%) ──────────────────────────────────────
-    tsk = db.query(models.KinesiophobiaRecord)\
-        .filter(models.KinesiophobiaRecord.user_id == user_id)\
-        .order_by(models.KinesiophobiaRecord.timestamp.desc()).first()
-    tsk_score = tsk.score if tsk else 22  # default mid-range
-    # TSK range 11-44; risk starts at 25+
-    kinesio_risk = max(0, (tsk_score - 11) / (44 - 11) * 100) if tsk else 30
+    tsk_score = tsk.score if tsk else (latest_survey.kinesiophobia_score if latest_survey and latest_survey.kinesiophobia_score else 22)
+    kinesio_risk = max(0, (tsk_score - 11) / (44 - 11) * 100) if (tsk or (latest_survey and latest_survey.kinesiophobia_score)) else 25
 
     # ── 4. Symmetry / Asymmetry Component (15%) ───────────────────────────────
-    recent_vs = db.query(models.VisionSession)\
-        .filter(models.VisionSession.user_id == user_id,
-                models.VisionSession.timestamp >= now - datetime.timedelta(days=14))\
-        .order_by(models.VisionSession.timestamp.desc()).limit(5).all()
-    avg_symmetry = statistics.mean([s.symmetry for s in recent_vs if s.symmetry]) if recent_vs else 75
-    # Lower symmetry → higher risk. Perfect = 100, risk = 100 - symmetry
-    asymmetry_risk = max(0, 100 - avg_symmetry)
+    sym_values = [(float(s.symmetry) * 100.0 if float(s.symmetry) <= 1.0 else float(s.symmetry)) for s in recent_vs if s.symmetry is not None]
+    avg_symmetry = statistics.mean(sym_values) if sym_values else 90.0
+    asymmetry_risk = max(0.0, 100.0 - avg_symmetry)
 
     # ── 5. Sleep Deficit Component (10%) ──────────────────────────────────────
-    recent_wearable = db.query(models.WearableSession)\
-        .filter(models.WearableSession.user_id == user_id,
-                models.WearableSession.timestamp >= now - datetime.timedelta(days=7)).all()
-    avg_sleep = statistics.mean([w.sleep_hours for w in recent_wearable if w.sleep_hours]) \
-        if recent_wearable else 7.0
+    sleep_values = [float(w.sleep_hours) for w in recent_wearable if w.sleep_hours is not None]
+    avg_sleep = statistics.mean(sleep_values) if sleep_values else 7.0
     # <7h is deficit; risk scales linearly
     sleep_risk = max(0, (7.0 - avg_sleep) / 7.0 * 100) if avg_sleep < 7.0 else 0
 

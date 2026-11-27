@@ -7,3 +7,8 @@ python-multipart
 groq
 python-dotenv
 Pillow
+pymupdf
+easyocr
+opencv-python
+reportlab
+numpy
