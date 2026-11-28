@@ -27,54 +27,30 @@ class _ProgramsScreenState extends ConsumerState<ProgramsScreen> {
   }
 
   Future<void> _load({bool forceRegenerate = false}) async {
-    setState(() => _loading = true);
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
+    if (forceRegenerate) api.resetReachability();
     final prefs = await SharedPreferences.getInstance();
 
     Map<String, dynamic>? loadedProg;
     final doneKeys = <String>{};
 
-    if (!forceRegenerate) {
+    // Hydrate local SharedPreferences / SQLite cache immediately so offline users never hang.
+    final rawLocal = prefs.getString('rehab_prog_$uid');
+    if (rawLocal != null) {
       try {
-        final saved = await api.getProgramProgress(uid);
-        if (saved['program_json'] is Map && (saved['program_json'] as Map).isNotEmpty) {
-          loadedProg = Map<String, dynamic>.from(saved['program_json'] as Map);
-          final ct = (saved['completed_tasks'] as Map?) ?? {};
-          ct.forEach((k, v) {
-            if (v == true) doneKeys.add(k.toString());
-          });
-        }
+        loadedProg = Map<String, dynamic>.from(jsonDecode(rawLocal) as Map);
+        doneKeys.addAll(prefs.getStringList('rehab_done_$uid') ?? const []);
       } catch (_) {}
-
-      if (loadedProg == null) {
-        final rawLocal = prefs.getString('rehab_prog_$uid');
-        if (rawLocal != null) {
-          try {
-            loadedProg = Map<String, dynamic>.from(jsonDecode(rawLocal) as Map);
-            doneKeys.addAll(prefs.getStringList('rehab_done_$uid') ?? const []);
-          } catch (_) {}
-        }
+    }
+    if (loadedProg == null) {
+      final cachedProg = await api.readLocalCache<Map<String, dynamic>>('program_progress_$uid');
+      if (cachedProg != null && cachedProg['program_json'] is Map && (cachedProg['program_json'] as Map).isNotEmpty) {
+        loadedProg = Map<String, dynamic>.from(cachedProg['program_json'] as Map);
       }
     }
 
-    if (loadedProg == null || forceRegenerate) {
-      final generated = await api.generateProgram(uid).catchError((_) => <String, dynamic>{});
-      if (generated.isNotEmpty) {
-        loadedProg = generated;
-        await prefs.setString('rehab_prog_$uid', jsonEncode(generated));
-        await prefs.setStringList('rehab_done_$uid', const []);
-        try {
-          await api.saveProgramProgress(uid, {
-            'program_title': generated['title'],
-            'program_json': generated,
-            'completed_tasks': {},
-          });
-        } catch (_) {}
-      }
-    }
-
-    if (mounted) {
+    if (mounted && loadedProg != null && !forceRegenerate) {
       setState(() {
         _program = loadedProg;
         _completed
@@ -82,6 +58,53 @@ class _ProgramsScreenState extends ConsumerState<ProgramsScreen> {
           ..addAll(doneKeys);
         _loading = false;
       });
+    } else if (_program == null && mounted) {
+      setState(() => _loading = true);
+    }
+
+    try {
+      if (!forceRegenerate) {
+        try {
+          final saved = await api.getProgramProgress(uid);
+          if (saved['program_json'] is Map && (saved['program_json'] as Map).isNotEmpty) {
+            loadedProg = Map<String, dynamic>.from(saved['program_json'] as Map);
+            doneKeys.clear();
+            final ct = (saved['completed_tasks'] as Map?) ?? {};
+            ct.forEach((k, v) {
+              if (v == true) doneKeys.add(k.toString());
+            });
+          }
+        } catch (_) {}
+      }
+
+      if (loadedProg == null || forceRegenerate) {
+        final generated = await api.generateProgram(uid).catchError((_) => <String, dynamic>{});
+        if (generated.isNotEmpty) {
+          loadedProg = generated;
+          doneKeys.clear();
+          await prefs.setString('rehab_prog_$uid', jsonEncode(generated));
+          await prefs.setStringList('rehab_done_$uid', const []);
+          try {
+            await api.saveProgramProgress(uid, {
+              'program_title': generated['title'],
+              'program_json': generated,
+              'completed_tasks': {},
+            });
+          } catch (_) {}
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _program = loadedProg;
+          _completed
+            ..clear()
+            ..addAll(doneKeys);
+          _loading = false;
+        });
+      }
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
     }
   }
 

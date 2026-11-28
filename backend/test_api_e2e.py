@@ -262,6 +262,62 @@ class BackendEndToEndTest(unittest.TestCase):
         self.assertEqual(chat.status_code, 200)
         self.assertGreater(len(chat.json().get("response", "")), 20)
 
+    def test_08_scan_updates_analytics_projections_and_telemetry(self):
+        scan_user = "dynamic-scan-user"
+        self.client.post("/users/", json={"user_id": scan_user, "email": "scan@physiotwin.app", "weight": 80.0})
+
+        # Clean low-deviation scan
+        r_clean = self.client.post("/sessions/vision", json={
+            "user_id": scan_user,
+            "task_type": "Squat-Analysis",
+            "joint_angles_json": json.dumps({"Shoulder Tilt": 0.5, "Hip Tilt": 0.5, "Head Forward": 1.0, "Knee Valgus": 0.5, "Trunk Lean": 1.0}),
+            "rom": 120.0,
+            "movement_speed": 12.0,
+            "symmetry": 0.99,
+            "stability": 0.97,
+            "kinematics": [],
+        })
+        self.assertEqual(r_clean.status_code, 200)
+        clean_zones = r_clean.json()["zone_risks"]
+
+        # Elevated valgus + tilt scan must shift zone risks, projections & deep telemetry significantly
+        r_strain = self.client.post("/sessions/vision", json={
+            "user_id": scan_user,
+            "task_type": "Squat-Analysis",
+            "joint_angles_json": json.dumps({"Shoulder Tilt": 7.0, "Hip Tilt": 6.5, "Head Forward": 9.0, "Knee Valgus": 16.5, "Trunk Lean": 10.0}),
+            "rom": 95.0,
+            "movement_speed": 18.0,
+            "symmetry": 0.81,
+            "stability": 0.72,
+            "kinematics": [
+                {"timestamp_ms": 0, "angles": {"Left Knee": 160, "Right Knee": 162, "Knee Valgus": 2.0}, "stress": {"left_knee": 20}},
+                {"timestamp_ms": 400, "angles": {"Left Knee": 100, "Right Knee": 125, "Knee Valgus": 16.5}, "stress": {"left_knee": 78}},
+            ],
+        })
+        self.assertEqual(r_strain.status_code, 200)
+        strain_zones = r_strain.json()["zone_risks"]
+        self.assertGreater(strain_zones["left_knee"], clean_zones["left_knee"] + 40)
+        self.assertGreater(strain_zones["lumbar"], clean_zones["lumbar"] + 30)
+
+        # Projections must not 500 when untouched zones exist
+        proj = self.client.get(f"/analytics/projections/{scan_user}")
+        self.assertEqual(proj.status_code, 200)
+        self.assertEqual(len(proj.json()), 3)
+
+        # Analytics summary returns percentage-scaled symmetry (0..100, not 0.81)
+        summary = self.client.get(f"/analytics/summary/{scan_user}")
+        self.assertEqual(summary.status_code, 200)
+        rom_trend = summary.json()["rom_trend"]
+        self.assertGreater(rom_trend[-1]["symmetry"], 50.0)
+
+        # Deep insights returns live telemetry derived from body mass 80kg & knee valgus
+        insights = self.client.post(f"/analytics/deep-insights/{scan_user}")
+        self.assertEqual(insights.status_code, 200)
+        body = insights.json()
+        self.assertIn("telemetry", body)
+        self.assertEqual(body["telemetry"]["user_weight_kg"], 80.0)
+        self.assertGreater(body["telemetry"]["valgus_velocity_deg_s"], 20.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

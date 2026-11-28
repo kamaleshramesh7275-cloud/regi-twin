@@ -7,6 +7,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../app/theme.dart';
 import '../../core/network/dio_client.dart';
 import '../auth/auth_repository.dart';
+import '../digital_twin/avatar_provider.dart';
 
 class AnalyticsScreen extends ConsumerStatefulWidget {
   const AnalyticsScreen({super.key});
@@ -25,15 +26,31 @@ class _AnalyticsScreenState extends ConsumerState<AnalyticsScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
-    final res = await ref.read(apiClientProvider).getAnalyticsSummary(uid).catchError((_) => <String, dynamic>{});
-    if (mounted) {
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+
+    final cached = await api.readLocalCache<Map<String, dynamic>>('analytics_summary_$uid');
+    if (mounted && cached != null) {
       setState(() {
-        _summary = res;
+        _summary = cached;
         _loading = false;
       });
+    } else if (_summary == null && mounted) {
+      setState(() => _loading = true);
+    }
+
+    try {
+      final res = await api.getAnalyticsSummary(uid).catchError((_) => cached ?? <String, dynamic>{});
+      if (mounted) {
+        setState(() {
+          _summary = res;
+          _loading = false;
+        });
+      }
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
     }
   }
 
@@ -57,17 +74,21 @@ class _AnalyticsScreenState extends ConsumerState<AnalyticsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final romTrend = (_summary?['rom_trend'] as List?) ??
-        const [
-          {'date': 'W1', 'rom': 82, 'symmetry': 74},
-          {'date': 'W2', 'rom': 90, 'symmetry': 81},
-          {'date': 'W3', 'rom': 98, 'symmetry': 88},
-          {'date': 'W4', 'rom': 106, 'symmetry': 93},
-        ];
-    final painTrend = (_summary?['pain_trend'] as List?) ?? [];
+    ref.listen<int>(scanRevisionProvider, (_, _) => _load(forceRefresh: true));
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
+    final romTrend = (_summary?['rom_trend'] as List?) ?? const [];
+    final painTrend = (_summary?['pain_trend'] as List?) ?? const [];
+
+    double pct(num? raw) {
+      if (raw == null) return 0.0;
+      final v = raw.toDouble();
+      return v <= 1.0 ? v * 100.0 : v;
+    }
 
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: () => _load(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -108,58 +129,70 @@ class _AnalyticsScreenState extends ConsumerState<AnalyticsScreen> {
                       ],
                     ),
                     const SizedBox(height: 14),
-                    SizedBox(
-                      height: 210,
-                      child: LineChart(
-                        LineChartData(
-                          borderData: FlBorderData(show: false),
-                          gridData: const FlGridData(show: true, drawVerticalLine: false),
-                          lineTouchData: LineTouchData(
-                            touchTooltipData: LineTouchTooltipData(getTooltipColor: (_) => AppColors.surface),
+                    if (romTrend.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 28),
+                        child: Center(
+                          child: Text(
+                            'No scans captured yet. Complete a Pose Capture scan to see real ROM & symmetry trajectories.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: AppColors.textMuted, fontSize: 13),
                           ),
-                          titlesData: FlTitlesData(
-                            topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                            rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                            leftTitles: AxisTitles(
-                              sideTitles: SideTitles(
-                                showTitles: true,
-                                reservedSize: 34,
-                                getTitlesWidget: (v, _) => Text('${v.round()}', style: const TextStyle(fontSize: 10, color: AppColors.textMuted)),
+                        ),
+                      )
+                    else
+                      SizedBox(
+                        height: 210,
+                        child: LineChart(
+                          LineChartData(
+                            borderData: FlBorderData(show: false),
+                            gridData: const FlGridData(show: true, drawVerticalLine: false),
+                            lineTouchData: LineTouchData(
+                              touchTooltipData: LineTouchTooltipData(getTooltipColor: (_) => AppColors.surface),
+                            ),
+                            titlesData: FlTitlesData(
+                              topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                              rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                              leftTitles: AxisTitles(
+                                sideTitles: SideTitles(
+                                  showTitles: true,
+                                  reservedSize: 34,
+                                  getTitlesWidget: (v, _) => Text('${v.round()}', style: const TextStyle(fontSize: 10, color: AppColors.textMuted)),
+                                ),
+                              ),
+                              bottomTitles: AxisTitles(
+                                sideTitles: SideTitles(
+                                  showTitles: true,
+                                  interval: (romTrend.length / 4).ceilToDouble().clamp(1, 30),
+                                  getTitlesWidget: (v, _) {
+                                    final idx = v.round();
+                                    if (idx < 0 || idx >= romTrend.length) return const SizedBox.shrink();
+                                    final lbl = (romTrend[idx] as Map)['date']?.toString() ?? 'S${idx + 1}';
+                                    return Padding(
+                                      padding: const EdgeInsets.only(top: 5),
+                                      child: Text(lbl.split(' ').first, style: const TextStyle(fontSize: 9.5, color: AppColors.textMuted)),
+                                    );
+                                  },
+                                ),
                               ),
                             ),
-                            bottomTitles: AxisTitles(
-                              sideTitles: SideTitles(
-                                showTitles: true,
-                                interval: 1,
-                                getTitlesWidget: (v, _) {
-                                  final idx = v.round();
-                                  if (idx < 0 || idx >= romTrend.length) return const SizedBox.shrink();
-                                  final lbl = (romTrend[idx] as Map)['date']?.toString() ?? 'S$idx';
-                                  return Padding(
-                                    padding: const EdgeInsets.only(top: 5),
-                                    child: Text(lbl, style: const TextStyle(fontSize: 9.5, color: AppColors.textMuted)),
-                                  );
-                                },
+                            lineBarsData: [
+                              LineChartBarData(
+                                spots: romTrend.asMap().entries.map((e) => FlSpot(e.key.toDouble(), ((e.value as Map)['rom'] as num?)?.toDouble() ?? 0)).toList(),
+                                color: AppColors.primary,
+                                isCurved: romTrend.length > 1,
+                                barWidth: 3,
                               ),
-                            ),
+                              LineChartBarData(
+                                spots: romTrend.asMap().entries.map((e) => FlSpot(e.key.toDouble(), pct((e.value as Map)['symmetry'] as num?))).toList(),
+                                color: AppColors.emerald,
+                                isCurved: romTrend.length > 1,
+                                barWidth: 2.5,
+                              ),
+                            ],
                           ),
-                          lineBarsData: [
-                            LineChartBarData(
-                              spots: romTrend.asMap().entries.map((e) => FlSpot(e.key.toDouble(), ((e.value as Map)['rom'] as num?)?.toDouble() ?? 90)).toList(),
-                              color: AppColors.primary,
-                              isCurved: true,
-                              barWidth: 3,
-                            ),
-                            LineChartBarData(
-                              spots: romTrend.asMap().entries.map((e) => FlSpot(e.key.toDouble(), ((e.value as Map)['symmetry'] as num?)?.toDouble() ?? 85)).toList(),
-                              color: AppColors.emerald,
-                              isCurved: true,
-                              barWidth: 2.5,
-                            ),
-                          ],
                         ),
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -221,34 +254,59 @@ class _TimelineScreenState extends ConsumerState<TimelineScreen> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
-    final res = await ref.read(apiClientProvider).getSessionHistory(uid).catchError((_) => <dynamic>[]);
-    if (mounted) setState(() { _sessions = res; _loading = false; });
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+
+    final cached = await api.readLocalCache<List<dynamic>>('sessions_history_$uid');
+    if (mounted && cached != null) {
+      setState(() {
+        _sessions = cached;
+        _loading = false;
+      });
+    }
+    try {
+      final res = await api.getSessionHistory(uid).catchError((_) => cached ?? <dynamic>[]);
+      if (mounted) setState(() { _sessions = res; _loading = false; });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        const Text('Assessment Timeline', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900)),
-        const SizedBox(height: 14),
-        if (_loading)
-          const Center(child: CircularProgressIndicator())
-        else if (_sessions.isEmpty)
-          const Card(child: Padding(padding: EdgeInsets.all(20), child: Text('No movement sessions logged yet.')))
-        else
-          for (final s in _sessions)
-            Card(
-              margin: const EdgeInsets.only(bottom: 10),
-              child: ListTile(
-                leading: const Icon(Icons.history_rounded, color: AppColors.cyan),
-                title: Text((s as Map)['task_type']?.toString() ?? 'Session', style: const TextStyle(fontWeight: FontWeight.w700)),
-                subtitle: Text('${s['timestamp'] ?? ''} · ROM ${s['rom'] ?? '—'}° · Symmetry ${(((s['symmetry'] as num?) ?? 0.9) * 100).round()}%'),
-              ),
-            ),
-      ],
+    ref.listen<int>(scanRevisionProvider, (_, _) => _load(forceRefresh: true));
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
+    return RefreshIndicator(
+      onRefresh: () => _load(forceRefresh: true),
+      child: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const Text('Assessment Timeline', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900)),
+          const SizedBox(height: 14),
+          if (_loading)
+            const Center(child: CircularProgressIndicator())
+          else if (_sessions.isEmpty)
+            const Card(child: Padding(padding: EdgeInsets.all(20), child: Text('No movement sessions logged yet.')))
+          else
+            for (final s in _sessions)
+              Builder(builder: (_) {
+                final symRaw = ((s as Map)['symmetry'] as num?)?.toDouble() ?? 0.9;
+                final symPct = symRaw <= 1.0 ? (symRaw * 100).round() : symRaw.round();
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  child: ListTile(
+                    leading: const Icon(Icons.history_rounded, color: AppColors.cyan),
+                    title: Text(s['task_type']?.toString() ?? 'Session', style: const TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: Text('${s['timestamp'] ?? ''} · ROM ${s['rom'] ?? '—'}° · Symmetry $symPct%'),
+                  ),
+                );
+              }),
+        ],
+      ),
     );
   }
 }
@@ -263,6 +321,7 @@ class InsightsScreen extends ConsumerStatefulWidget {
 class _InsightsScreenState extends ConsumerState<InsightsScreen> {
   String _weeklyLetter = '';
   String _deepInsights = '';
+  Map<String, dynamic> _metrics = {};
   bool _loading = true;
 
   @override
@@ -271,18 +330,45 @@ class _InsightsScreenState extends ConsumerState<InsightsScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
-    final letter = await api.getWeeklyLetter(uid).catchError((_) => 'Complete a capture session to generate your AI weekly briefing.');
-    final deep = await api.getDeepInsights(uid).catchError((_) => 'AI Biomechanical Deep Insights require FastAPI + Groq API connectivity.');
-    if (mounted) {
+    if (forceRefresh) api.resetReachability();
+
+    final cachedLetter = await api.readLocalCache<String>('weekly_letter_$uid');
+    final cachedDeep = await api.readLocalCache<String>('deep_insights_$uid');
+    final cachedMetrics = await api.readLocalCache<Map<String, dynamic>>('latest_deep_metrics_$uid');
+    if (mounted && (cachedLetter != null || cachedDeep != null || cachedMetrics != null)) {
       setState(() {
-        _weeklyLetter = letter;
-        _deepInsights = deep;
+        if (cachedLetter != null && cachedLetter.isNotEmpty) _weeklyLetter = cachedLetter;
+        if (cachedDeep != null && cachedDeep.isNotEmpty) _deepInsights = cachedDeep;
+        if (cachedMetrics != null) _metrics = cachedMetrics;
         _loading = false;
       });
+    } else if (mounted && _deepInsights.isEmpty && _weeklyLetter.isEmpty) {
+      setState(() => _loading = true);
+    }
+
+    try {
+      final results = await Future.wait([
+        api.getWeeklyLetter(uid).catchError((_) => cachedLetter ?? 'Complete a capture session to generate your AI weekly briefing.'),
+        api.getDeepInsightsFull(uid).catchError((_) => <String, dynamic>{
+              'insights': cachedDeep ?? 'Complete a live or gallery capture session to unlock deep biomechanical insights.',
+              if (cachedMetrics != null) 'metrics': cachedMetrics,
+            }),
+      ]);
+      final letter = results[0] as String;
+      final deepFull = results[1] as Map<String, dynamic>;
+      if (mounted) {
+        setState(() {
+          _weeklyLetter = letter;
+          _deepInsights = deepFull['insights']?.toString() ?? '';
+          _metrics = deepFull['metrics'] is Map ? Map<String, dynamic>.from(deepFull['metrics'] as Map) : {};
+          _loading = false;
+        });
+      }
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
     }
   }
 
@@ -297,8 +383,12 @@ class _InsightsScreenState extends ConsumerState<InsightsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(scanRevisionProvider, (_, _) => _load(forceRefresh: true));
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: () => _load(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -307,6 +397,25 @@ class _InsightsScreenState extends ConsumerState<InsightsScreen> {
           if (_loading)
             const Center(child: Padding(padding: EdgeInsets.all(32), child: CircularProgressIndicator()))
           else ...[
+            if (_metrics.isNotEmpty) ...[
+              GridView.count(
+                crossAxisCount: 2,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                crossAxisSpacing: 10,
+                mainAxisSpacing: 10,
+                childAspectRatio: 1.9,
+                children: [
+                  _TelemetryTile(label: 'Bilateral Symmetry', value: '${_metrics['bilateral_symmetry'] ?? '—'}', color: AppColors.emerald),
+                  _TelemetryTile(label: 'Ground Reaction', value: '${_metrics['ground_reaction_force_bw'] ?? '—'}', color: AppColors.cyan),
+                  _TelemetryTile(label: 'Spine L4-L5 Flex', value: '${_metrics['spine_lumbar_flexion'] ?? '—'}', color: AppColors.purple),
+                  _TelemetryTile(label: 'Valgus Velocity', value: '${_metrics['valgus_velocity'] ?? '—'}', color: AppColors.amber),
+                  _TelemetryTile(label: 'Angular Accel', value: '${_metrics['angular_acceleration'] ?? '—'}', color: AppColors.primary),
+                  _TelemetryTile(label: 'Form Fatigue Decay', value: '${_metrics['reps_decay'] ?? '—'}', color: AppColors.orange),
+                ],
+              ),
+              const SizedBox(height: 14),
+            ],
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -336,6 +445,32 @@ class _InsightsScreenState extends ConsumerState<InsightsScreen> {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _TelemetryTile extends StatelessWidget {
+  final String label;
+  final String value;
+  final Color color;
+
+  const _TelemetryTile({required this.label, required this.value, required this.color});
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10.5, color: AppColors.textMuted, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 4),
+            Text(value, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: color)),
+          ],
+        ),
       ),
     );
   }

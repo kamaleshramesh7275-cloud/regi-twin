@@ -31,6 +31,7 @@ const DEMO_ACTION_PLAN: any[] = [];
 const isDemoMode = () => false;
 
 export function HistoryPage() {
+  const { user } = useAuth();
   const [sessions, setSessions] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState('All');
@@ -41,9 +42,10 @@ export function HistoryPage() {
   const [painScore, setPainScore] = useState(5);
   const [loggingPain, setLoggingPain] = useState(false);
 
+  const uid = user?.uid || auth.currentUser?.uid || "dev-athlete";
+
   const fetchPainLogs = async () => {
     try {
-      const uid = auth.currentUser?.uid || "";
       const logs = await api.getPainHistory(uid);
       setPainLogs(logs);
     } catch (err) {
@@ -53,7 +55,6 @@ export function HistoryPage() {
 
   const fetchHistory = async () => {
     try {
-      const uid = auth.currentUser?.uid || "";
       const data = await api.getSessionHistory(uid);
       setSessions(data || []);
     } catch (err) {
@@ -66,12 +67,11 @@ export function HistoryPage() {
   useEffect(() => {
     fetchHistory();
     fetchPainLogs();
-  }, []);
+  }, [uid]);
 
   const handleLogPain = async () => {
     setLoggingPain(true);
     try {
-      const uid = auth.currentUser?.uid || "test-user";
       await api.logPain(uid, { zone: selectedZone, score: painScore });
       await fetchPainLogs();
     } catch (err) {
@@ -310,22 +310,8 @@ export function TimelinePage() {
   useEffect(() => {
     async function fetchHistory() {
       try {
-        const uid = user?.uid || auth.currentUser?.uid || "test-user";
-        let data = await api.getSessionHistory(uid);
-
-        if (!data || data.length === 0) {
-          // Fallback realistic progressive timeline
-          data = Array.from({ length: 6 }).map((_, i) => ({
-            id: `mock-${i}`,
-            timestamp: new Date(Date.now() - 1000 * 60 * 60 * 24 * (6 - i)).toISOString(),
-            task_type: i % 2 === 0 ? "Standing-Posture-Scan" : "Mobility-Assessment",
-            rom: 175 + i,
-            symmetry: 0.94 + (i * 0.01) + (Math.random() * 0.01),
-            stability: 0.70 + (i * 0.015) + (Math.random() * 0.01),
-            movement_speed: 12 + i,
-            badge: i === 5 ? "Personal Best" : i === 0 ? "Baseline Assessment" : null
-          }));
-        }
+        const uid = user?.uid || auth.currentUser?.uid || "dev-athlete";
+        const data = await api.getSessionHistory(uid) || [];
 
         // Sort chronologically (oldest to newest for progression chart)
         const sorted = [...data].sort((a: any, b: any) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
@@ -648,16 +634,19 @@ export function TimelinePage() {
 }
 
 export function InsightsPage() {
+  const { user } = useAuth();
   const [insights, setInsights] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<any>(null);
+  const [telemetry, setTelemetry] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const uid = user?.uid || auth.currentUser?.uid || "dev-athlete";
 
   const fetchInsights = async () => {
     setLoading(true);
     setError(null);
     try {
-      const uid = auth.currentUser?.uid || "dev-athlete";
       const res = await api.getDeepInsights(uid);
       if (res && res.insights) {
         setInsights(res.insights);
@@ -667,6 +656,10 @@ export function InsightsPage() {
         setMetrics(res.metrics);
         sessionStorage.setItem("lastMetrics", JSON.stringify(res.metrics));
       }
+      if (res && res.telemetry) {
+        setTelemetry(res.telemetry);
+        sessionStorage.setItem("lastTelemetry", JSON.stringify(res.telemetry));
+      }
     } catch (err: any) {
       setError(err.message || "Failed to generate dynamic insights");
     } finally {
@@ -675,21 +668,19 @@ export function InsightsPage() {
   };
 
   useEffect(() => {
-    async function loadInsights() {
-      const cachedInsights = sessionStorage.getItem("lastInsights");
-      const cachedMetrics = sessionStorage.getItem("lastMetrics");
-      if (cachedInsights) {
-        setInsights(cachedInsights);
-      }
-      if (cachedMetrics) {
-        try { setMetrics(JSON.parse(cachedMetrics)); } catch (e) {}
-      }
-      if (!cachedInsights) {
-        await fetchInsights();
-      }
+    const cachedInsights = sessionStorage.getItem("lastInsights");
+    const cachedMetrics = sessionStorage.getItem("lastMetrics");
+    const cachedTelemetry = sessionStorage.getItem("lastTelemetry");
+    if (cachedInsights) setInsights(cachedInsights);
+    if (cachedMetrics) {
+      try { setMetrics(JSON.parse(cachedMetrics)); } catch {}
     }
-    loadInsights();
-  }, []);
+    if (cachedTelemetry) {
+      try { setTelemetry(JSON.parse(cachedTelemetry)); } catch {}
+    }
+    // Always fetch fresh insights from backend so post-scan data is never stale
+    fetchInsights();
+  }, [uid]);
 
   const renderMarkdownText = (text: string) => {
     return text.split('\n').map((line, i) => {
@@ -712,17 +703,16 @@ export function InsightsPage() {
 
   const annotatedImage = sessionStorage.getItem("lastAnnotatedImage");
 
-  // Fallback metric card values if metrics object is loading
   const displayMetrics = metrics || {
-    bilateral_symmetry: "95.0%",
-    ground_reaction_force_bw: "1.22 BW",
-    "ground_reaction_force_n": "860 N",
-    spine_lumbar_flexion: "11.2° (L4-L5)",
-    spine_thoracolumbar: "14.8°",
-    valgus_velocity: "13.4 °/s",
-    "angular_acceleration": "39.2 °/s²",
-    reps_decay: "6.5% Loss",
-    task_type: "Active Session"
+    bilateral_symmetry: "—",
+    ground_reaction_force_bw: "—",
+    ground_reaction_force_n: "Pending Scan",
+    spine_lumbar_flexion: "—",
+    spine_thoracolumbar: "—",
+    valgus_velocity: "—",
+    angular_acceleration: "—",
+    reps_decay: "—",
+    task_type: "No Scan Yet"
   };
 
   const isBicepCurl = displayMetrics.task_type?.toLowerCase().includes("bicep") || displayMetrics.task_type?.toLowerCase().includes("curl");
@@ -840,11 +830,11 @@ export function InsightsPage() {
               Interactive Biomechanical Telemetry Breakdown
             </h2>
           </div>
-          <BilateralSymmetryRadar />
-          <GRFEstimatorPanel />
-          <SpinalSegmentationView />
-          <ValgusVelocityAlert />
-          <FormDecayTracker />
+          <BilateralSymmetryRadar joints={telemetry?.joints} />
+          <GRFEstimatorPanel userWeightKg={telemetry?.user_weight_kg} peakAccelerationY={telemetry?.peak_acc_y} />
+          <SpinalSegmentationView segments={telemetry?.spinal_segments} />
+          <ValgusVelocityAlert angularVelocityDegSec={telemetry?.valgus_velocity_deg_s} angularAccelDegSec2={telemetry?.angular_accel_deg_s2} />
+          <FormDecayTracker reps={telemetry?.form_decay_reps} />
         </section>
 
         {/* ── Report Section ── */}

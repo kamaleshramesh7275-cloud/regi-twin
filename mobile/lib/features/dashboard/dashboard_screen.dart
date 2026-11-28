@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../../app/theme.dart';
 import '../../core/network/dio_client.dart';
 import '../auth/auth_repository.dart';
+import '../digital_twin/avatar_provider.dart';
 import 'chat_interface.dart';
 import 'simulator_panel.dart';
 
@@ -30,8 +31,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     if (widget.demoMode) {
       setState(() {
         _data = {
@@ -62,28 +62,49 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
+    if (forceRefresh) {
+      api.resetReachability();
+    }
+
+    // Hydrate cached SQLite snapshot immediately so offline / returning views open without spinning.
+    final cachedDash = await api.readLocalCache<Map<String, dynamic>>('dashboard_$uid');
+    final cachedRisk = await api.readLocalCache<Map<String, dynamic>>('injury_risk_$uid');
+    if (mounted && cachedDash != null) {
+      setState(() {
+        _data = cachedDash;
+        _injuryRisk = cachedRisk;
+        _loading = false;
+      });
+    } else if (_data == null && mounted) {
+      setState(() => _loading = true);
+    }
 
     try {
-      final dash = await api.getDashboard(uid);
-      final risk = await api.getInjuryRisk(uid).catchError((_) => <String, dynamic>{});
+      final results = await Future.wait([
+        api.getDashboard(uid),
+        api.getInjuryRisk(uid).catchError((_) => <String, dynamic>{}),
+      ]);
+      final dash = results[0];
+      final risk = results[1];
       if (mounted) {
         setState(() {
           _data = dash;
-          _injuryRisk = risk.isEmpty ? null : risk;
+          if (risk.isNotEmpty) _injuryRisk = risk;
           _loading = false;
         });
       }
     } catch (_) {
       if (mounted) {
         setState(() {
-          _data = {
-            'mobility': 85.0,
-            'stability': 70.0,
-            'quality': 92.0,
-            'cardio': 78.0,
-            'recovery': 88.0,
-            'reserve': 55.0,
-            'confidence': 'Low',
+          _data ??= {
+            'mobility': 0.0,
+            'stability': 0.0,
+            'quality': 0.0,
+            'cardio': 0.0,
+            'recovery': 0.0,
+            'reserve': 0.0,
+            'confidence': 'None',
+            'trend_data': [],
           };
           _loading = false;
         });
@@ -93,6 +114,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(scanRevisionProvider, (_, _) => _load(forceRefresh: true));
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
     if (_loading || _data == null) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -107,7 +132,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final trend = (_data!['trend_data'] as List?) ?? [];
 
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: () => _load(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [

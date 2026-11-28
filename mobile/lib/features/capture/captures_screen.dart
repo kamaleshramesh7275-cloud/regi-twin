@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/theme.dart';
 import '../../core/network/dio_client.dart';
 import '../auth/auth_repository.dart';
+import '../digital_twin/avatar_provider.dart';
 
 class CapturesScreen extends ConsumerStatefulWidget {
   const CapturesScreen({super.key});
@@ -27,15 +28,31 @@ class _CapturesScreenState extends ConsumerState<CapturesScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
-    final hist = await ref.read(apiClientProvider).getSessionHistory(uid).catchError((_) => <dynamic>[]);
-    if (mounted) {
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+
+    final cached = await api.readLocalCache<List<dynamic>>('sessions_history_$uid');
+    if (mounted && cached != null) {
       setState(() {
-        _sessions = hist;
+        _sessions = cached;
         _loading = false;
       });
+    } else if (_sessions.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+
+    try {
+      final hist = await api.getSessionHistory(uid).catchError((_) => cached ?? <dynamic>[]);
+      if (mounted) {
+        setState(() {
+          _sessions = hist;
+          _loading = false;
+        });
+      }
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
     }
   }
 
@@ -83,6 +100,10 @@ class _CapturesScreenState extends ConsumerState<CapturesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(scanRevisionProvider, (_, _) => _load(forceRefresh: true));
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
     if (_replay != null) {
       final kinematics = (_replay!['kinematics'] as List?) ?? [];
       final anomalies = (_replay!['anomalies'] as List?) ?? [];
@@ -304,15 +325,20 @@ class _MuscleHeatmap2DPainter extends CustomPainter {
     final bg = Paint()..color = const Color(0xFF0F172A);
     canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(w * 0.25, 4, w * 0.5, h - 8), const Radius.circular(18)), bg);
 
+    // Cervical/Neck & Arms & Lumbar
+    canvas.drawCircle(Offset(w * 0.50, h * 0.08), 8, Paint()..color = _colorFor(stressLevels['neck']));
+    canvas.drawRect(Rect.fromLTWH(w * 0.14, h * 0.14, w * 0.09, h * 0.18), Paint()..color = _colorFor(stressLevels['left_arm']));
+    canvas.drawRect(Rect.fromLTWH(w * 0.77, h * 0.14, w * 0.09, h * 0.18), Paint()..color = _colorFor(stressLevels['right_arm']));
+    canvas.drawRect(Rect.fromLTWH(w * 0.34, h * 0.12, w * 0.32, h * 0.10), Paint()..color = _colorFor(stressLevels['lumbar']));
     // Thighs
-    canvas.drawRect(Rect.fromLTWH(w * 0.28, h * 0.2, w * 0.18, h * 0.28), Paint()..color = _colorFor(stressLevels['left_thigh']));
-    canvas.drawRect(Rect.fromLTWH(w * 0.54, h * 0.2, w * 0.18, h * 0.28), Paint()..color = _colorFor(stressLevels['right_thigh']));
+    canvas.drawRect(Rect.fromLTWH(w * 0.28, h * 0.24, w * 0.18, h * 0.25), Paint()..color = _colorFor(stressLevels['left_thigh']));
+    canvas.drawRect(Rect.fromLTWH(w * 0.54, h * 0.24, w * 0.18, h * 0.25), Paint()..color = _colorFor(stressLevels['right_thigh']));
     // Knees
-    canvas.drawCircle(Offset(w * 0.37, h * 0.54), 11, Paint()..color = _colorFor(stressLevels['left_knee']));
-    canvas.drawCircle(Offset(w * 0.63, h * 0.54), 11, Paint()..color = _colorFor(stressLevels['right_knee']));
+    canvas.drawCircle(Offset(w * 0.37, h * 0.56), 11, Paint()..color = _colorFor(stressLevels['left_knee']));
+    canvas.drawCircle(Offset(w * 0.63, h * 0.56), 11, Paint()..color = _colorFor(stressLevels['right_knee']));
     // Shins
-    canvas.drawRect(Rect.fromLTWH(w * 0.31, h * 0.62, w * 0.12, h * 0.3), Paint()..color = _colorFor(stressLevels['left_shin']));
-    canvas.drawRect(Rect.fromLTWH(w * 0.57, h * 0.62, w * 0.12, h * 0.3), Paint()..color = _colorFor(stressLevels['right_shin']));
+    canvas.drawRect(Rect.fromLTWH(w * 0.31, h * 0.64, w * 0.12, h * 0.28), Paint()..color = _colorFor(stressLevels['left_shin']));
+    canvas.drawRect(Rect.fromLTWH(w * 0.57, h * 0.64, w * 0.12, h * 0.28), Paint()..color = _colorFor(stressLevels['right_shin']));
   }
 
   @override

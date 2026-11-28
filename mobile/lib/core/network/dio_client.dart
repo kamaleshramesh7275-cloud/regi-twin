@@ -6,18 +6,79 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../config/app_config.dart';
 import '../storage/app_database.dart';
 
-/// Unified REST client wrapping all FastAPI endpoints with SQLite cache fallbacks.
+/// Unified REST client wrapping all FastAPI endpoints with SQLite cache fallbacks
+/// and a fast-fail reachability circuit breaker when the backend host is offline.
 class PhysioApiClient {
   final Dio _dio;
   final AppDatabase _db;
+
+  static DateTime? _unreachableUntil;
 
   PhysioApiClient(this._dio, this._db);
 
   String get baseUrl => _dio.options.baseUrl;
 
-  Future<bool> checkHealth() async {
+  /// Clears the offline circuit breaker so the next request probes the server live.
+  static void resetReachabilityState() {
+    _unreachableUntil = null;
+  }
+
+  void resetReachability() => resetReachabilityState();
+
+  static bool get isTemporarilyUnreachable =>
+      _unreachableUntil != null && DateTime.now().isBefore(_unreachableUntil!);
+
+  static void markUnreachable() {
+    _unreachableUntil = DateTime.now().add(const Duration(seconds: 15));
+  }
+
+  Future<T?> readLocalCache<T>(String key) => _db.getCache<T>(key);
+
+  Future<Map<String, dynamic>> _getCachedMap(
+    String path,
+    String cacheKey, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, dynamic>? fallback,
+  }) async {
     try {
-      final res = await _dio.get('/api/health');
+      final res = await _dio.get(path, queryParameters: queryParameters);
+      final data = Map<String, dynamic>.from(res.data as Map);
+      await _db.setCache(cacheKey, data);
+      return data;
+    } catch (_) {
+      final cached = await _db.getCache<Map<String, dynamic>>(cacheKey);
+      if (cached != null) return cached;
+      if (fallback != null) return fallback;
+      rethrow;
+    }
+  }
+
+  Future<List<dynamic>> _getCachedList(
+    String path,
+    String cacheKey, {
+    Map<String, dynamic>? queryParameters,
+    bool returnEmptyOnMiss = true,
+  }) async {
+    try {
+      final res = await _dio.get(path, queryParameters: queryParameters);
+      final data = List<dynamic>.from(res.data as List);
+      await _db.setCache(cacheKey, data);
+      return data;
+    } catch (_) {
+      final cached = await _db.getCache<List<dynamic>>(cacheKey);
+      if (cached != null) return cached;
+      if (returnEmptyOnMiss) return <dynamic>[];
+      rethrow;
+    }
+  }
+
+  Future<bool> checkHealth() async {
+    resetReachabilityState();
+    try {
+      final res = await _dio.get(
+        '/api/health',
+        options: Options(extra: const {'bypassCircuitBreaker': true}),
+      );
       return res.statusCode == 200;
     } catch (_) {
       return false;
@@ -90,26 +151,83 @@ class PhysioApiClient {
   }
 
   Future<Map<String, dynamic>> getInjuryRisk(String userId) async {
-    final res = await _dio.get('/analytics/injury-risk/$userId');
-    return Map<String, dynamic>.from(res.data as Map);
+    final cacheKey = 'injury_risk_$userId';
+    try {
+      final res = await _dio.get('/analytics/injury-risk/$userId');
+      final data = Map<String, dynamic>.from(res.data as Map);
+      await _db.setCache(cacheKey, data);
+      return data;
+    } catch (_) {
+      final cached = await _db.getCache<Map<String, dynamic>>(cacheKey);
+      if (cached != null) return cached;
+      rethrow;
+    }
   }
 
   Future<List<dynamic>> getDynamicProjections(String userId) async {
-    final res = await _dio.get('/analytics/projections/$userId');
-    return List<dynamic>.from(res.data as List);
+    final cacheKey = 'projections_$userId';
+    try {
+      final res = await _dio.get('/analytics/projections/$userId');
+      final list = List<dynamic>.from(res.data as List);
+      await _db.setCache(cacheKey, list);
+      return list;
+    } catch (_) {
+      final cached = await _db.getCache<List<dynamic>>(cacheKey);
+      if (cached != null) return cached;
+      rethrow;
+    }
   }
 
   Future<String> getWeeklyLetter(String userId) async {
-    final res = await _dio.post('/analytics/weekly-letter/$userId');
-    return (res.data as Map)['letter']?.toString() ?? '';
+    final cacheKey = 'weekly_letter_$userId';
+    try {
+      final res = await _dio.post(
+        '/analytics/weekly-letter/$userId',
+        options: Options(extra: const {'respectCircuitBreaker': true}),
+      );
+      final letter = (res.data as Map)['letter']?.toString() ?? '';
+      if (letter.isNotEmpty) await _db.setCache(cacheKey, letter);
+      return letter;
+    } catch (_) {
+      final cached = await _db.getCache<String>(cacheKey);
+      if (cached != null && cached.isNotEmpty) return cached;
+      rethrow;
+    }
   }
 
   Future<String> getDeepInsights(String userId) async {
-    final res = await _dio.post(
-      '/analytics/deep-insights/$userId',
-      options: Options(receiveTimeout: const Duration(seconds: 25)),
-    );
-    return (res.data as Map)['insights']?.toString() ?? '';
+    final res = await getDeepInsightsFull(userId);
+    return res['insights']?.toString() ?? '';
+  }
+
+  Future<Map<String, dynamic>> getDeepInsightsFull(String userId) async {
+    final cacheKey = 'deep_insights_$userId';
+    try {
+      final res = await _dio.post(
+        '/analytics/deep-insights/$userId',
+        options: Options(
+          receiveTimeout: const Duration(seconds: 20),
+          extra: const {'respectCircuitBreaker': true},
+        ),
+      );
+      final map = Map<String, dynamic>.from(res.data as Map);
+      final text = map['insights']?.toString() ?? '';
+      if (text.isNotEmpty) await _db.setCache(cacheKey, text);
+      if (map['metrics'] is Map) {
+        await _db.setCache('latest_deep_metrics_$userId', map['metrics']);
+      }
+      return map;
+    } catch (_) {
+      final cached = await _db.getCache<String>(cacheKey);
+      final cachedMetrics = await _db.getCache<Map<String, dynamic>>('latest_deep_metrics_$userId');
+      if (cached != null && cached.isNotEmpty) {
+        return {
+          'insights': cached,
+          if (cachedMetrics != null) 'metrics': cachedMetrics,
+        };
+      }
+      rethrow;
+    }
   }
 
   Future<String> chatWithTwin(String userId, List<Map<String, String>> messages) async {
@@ -122,9 +240,9 @@ class PhysioApiClient {
   }
 
   Future<List<Map<String, dynamic>>> getChatHistory(String userId) async {
-    final res = await _dio.get('/analytics/chat/history/$userId');
+    final raw = await _getCachedList('/analytics/chat/history/$userId', 'chat_history_$userId');
     return List<Map<String, dynamic>>.from(
-      (res.data as List).map((e) => Map<String, dynamic>.from(e as Map)),
+      raw.map((e) => Map<String, dynamic>.from(e as Map)),
     );
   }
 
@@ -146,35 +264,35 @@ class PhysioApiClient {
     return Map<String, dynamic>.from(res.data as Map);
   }
 
-  Future<List<dynamic>> getLeaderboard({String? userId}) async {
-    final res = await _dio.get(
-      '/analytics/leaderboard',
-      queryParameters: {if (userId != null) 'user_id': userId},
-    );
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getLeaderboard({String? userId}) =>
+      _getCachedList(
+        '/analytics/leaderboard',
+        'leaderboard_${userId ?? 'all'}',
+        queryParameters: {if (userId != null) 'user_id': userId},
+      );
 
-  Future<List<dynamic>> getAchievements(String userId) async {
-    final res = await _dio.get('/analytics/achievements/$userId');
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getAchievements(String userId) =>
+      _getCachedList('/analytics/achievements/$userId', 'achievements_$userId');
 
-  Future<List<dynamic>> getExternalApps(String userId) async {
-    final res = await _dio.get('/analytics/external-apps/$userId', queryParameters: {
-      'min_hours_ago': 1,
-      'max_hours_ago': 10,
-    });
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getExternalApps(String userId) =>
+      _getCachedList(
+        '/analytics/external-apps/$userId',
+        'external_apps_$userId',
+        queryParameters: const {'min_hours_ago': 1, 'max_hours_ago': 10},
+      );
 
   Future<Map<String, dynamic>> calculateDynamicRisk(
     Map<String, dynamic> baseRisk,
     Map<String, dynamic> fitData,
   ) async {
-    final res = await _dio.post('/analytics/dynamic-risk', data: {
-      'base_risk': baseRisk,
-      'fit_data': fitData,
-    });
+    final res = await _dio.post(
+      '/analytics/dynamic-risk',
+      data: {
+        'base_risk': baseRisk,
+        'fit_data': fitData,
+      },
+      options: Options(extra: const {'respectCircuitBreaker': true}),
+    );
     return Map<String, dynamic>.from(res.data as Map);
   }
 
@@ -200,9 +318,14 @@ class PhysioApiClient {
         'min_hours_ago': 1,
         'max_hours_ago': 10,
       });
-      final list = List<dynamic>.from(res.data as List);
-      await _db.setCache(cacheKey, list);
-      return list;
+      final serverList = List<dynamic>.from(res.data as List);
+      final existingCached = await _db.getCache<List<dynamic>>(cacheKey) ?? <dynamic>[];
+      final localUnsynced = existingCached
+          .where((e) => e is Map && e['id']?.toString().startsWith('local_') == true)
+          .toList();
+      final merged = [...localUnsynced, ...serverList];
+      await _db.setCache(cacheKey, merged);
+      return merged;
     } catch (_) {
       final cached = await _db.getCache<List<dynamic>>(cacheKey);
       if (cached != null) return cached;
@@ -211,8 +334,17 @@ class PhysioApiClient {
   }
 
   Future<Map<String, dynamic>> getCaptureReplay(String sessionId) async {
-    final res = await _dio.get('/captures/$sessionId/replay');
-    return Map<String, dynamic>.from(res.data as Map);
+    final cacheKey = 'capture_replay_$sessionId';
+    try {
+      final res = await _dio.get('/captures/$sessionId/replay');
+      final data = Map<String, dynamic>.from(res.data as Map);
+      await _db.setCache(cacheKey, data);
+      return data;
+    } catch (_) {
+      final cached = await _db.getCache<Map<String, dynamic>>(cacheKey);
+      if (cached != null) return cached;
+      rethrow;
+    }
   }
 
   // ── Wearables & Health Connect ─────────────────────────────────────────────
@@ -235,10 +367,12 @@ class PhysioApiClient {
     }
   }
 
-  Future<List<dynamic>> getWearableHistory(String userId, {int limit = 7}) async {
-    final res = await _dio.get('/wearables/history/$userId', queryParameters: {'limit': limit});
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getWearableHistory(String userId, {int limit = 7}) =>
+      _getCachedList(
+        '/wearables/history/$userId',
+        'wearable_history_${userId}_$limit',
+        queryParameters: {'limit': limit},
+      );
 
   Future<Map<String, dynamic>> syncHealthConnect(
     String userId,
@@ -331,20 +465,16 @@ class PhysioApiClient {
     return Map<String, dynamic>.from(res.data as Map);
   }
 
-  Future<List<dynamic>> getWorkoutTemplates(String userId) async {
-    final res = await _dio.get('/workouts/$userId/templates');
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getWorkoutTemplates(String userId) =>
+      _getCachedList('/workouts/$userId/templates', 'workout_templates_$userId');
 
   Future<Map<String, dynamic>> createWorkoutTemplate(String userId, Map<String, dynamic> data) async {
     final res = await _dio.post('/workouts/$userId/templates', data: data);
     return Map<String, dynamic>.from(res.data as Map);
   }
 
-  Future<Map<String, dynamic>> getWorkoutStats(String userId) async {
-    final res = await _dio.get('/workouts/$userId/stats');
-    return Map<String, dynamic>.from(res.data as Map);
-  }
+  Future<Map<String, dynamic>> getWorkoutStats(String userId) =>
+      _getCachedMap('/workouts/$userId/stats', 'workout_stats_$userId', fallback: {});
 
   Future<void> seedWorkoutWeek(String userId) async {
     await _dio.post('/workouts/seed-week/$userId');
@@ -393,10 +523,12 @@ class PhysioApiClient {
     }
   }
 
-  Future<Map<String, dynamic>> getWeeklyNutrition(String userId) async {
-    final res = await _dio.get('/nutrition/week/$userId');
-    return Map<String, dynamic>.from(res.data as Map);
-  }
+  Future<Map<String, dynamic>> getWeeklyNutrition(String userId) =>
+      _getCachedMap(
+        '/nutrition/week/$userId',
+        'nutrition_weekly_$userId',
+        fallback: const {'nutrition': <dynamic>[]},
+      );
 
   Future<void> logWater(String userId, int amountMl, {String? date}) async {
     await _dio.post('/nutrition/water/$userId', data: {
@@ -412,10 +544,12 @@ class PhysioApiClient {
     });
   }
 
-  Future<List<dynamic>> getWeightHistory(String userId, {int limit = 30}) async {
-    final res = await _dio.get('/nutrition/weight/$userId', queryParameters: {'limit': limit});
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getWeightHistory(String userId, {int limit = 30}) =>
+      _getCachedList(
+        '/nutrition/weight/$userId',
+        'weight_history_${userId}_$limit',
+        queryParameters: {'limit': limit},
+      );
 
   Future<void> seedNutritionWeek(String userId) async {
     await _dio.post('/nutrition/seed-week/$userId');
@@ -427,23 +561,23 @@ class PhysioApiClient {
     await _dio.post('/pain/log/$userId', data: {'zone': zone, 'score': score});
   }
 
-  Future<List<dynamic>> getPainHistory(String userId) async {
-    final res = await _dio.get('/pain/history/$userId', queryParameters: {
-      'min_hours_ago': 1,
-      'max_hours_ago': 10,
-    });
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getPainHistory(String userId) =>
+      _getCachedList(
+        '/pain/history/$userId',
+        'pain_history_$userId',
+        queryParameters: const {'min_hours_ago': 1, 'max_hours_ago': 10},
+      );
 
   Future<Map<String, dynamic>> generateProgram(String userId) async {
-    final res = await _dio.post('/programs/generate/$userId');
+    final res = await _dio.post(
+      '/programs/generate/$userId',
+      options: Options(extra: const {'respectCircuitBreaker': true}),
+    );
     return Map<String, dynamic>.from(res.data as Map);
   }
 
-  Future<List<dynamic>> getMedications(String userId) async {
-    final res = await _dio.get('/medications/$userId');
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getMedications(String userId) =>
+      _getCachedList('/medications/$userId', 'medications_$userId');
 
   Future<Map<String, dynamic>> addMedication(String userId, Map<String, dynamic> data) async {
     final res = await _dio.post('/medications/$userId', data: data);
@@ -459,19 +593,15 @@ class PhysioApiClient {
     await _dio.delete('/medications/$medId');
   }
 
-  Future<Map<String, dynamic>> getReadinessSurvey(String userId) async {
-    final res = await _dio.get('/analytics/readiness/$userId');
-    return Map<String, dynamic>.from(res.data as Map);
-  }
+  Future<Map<String, dynamic>> getReadinessSurvey(String userId) =>
+      _getCachedMap('/analytics/readiness/$userId', 'readiness_$userId', fallback: {});
 
   Future<void> submitReadinessSurvey(String userId, Map<String, dynamic> data) async {
     await _dio.post('/analytics/readiness/survey/$userId', data: data);
   }
 
-  Future<List<dynamic>> getCommunityPosts({int limit = 30}) async {
-    final res = await _dio.get('/community/posts', queryParameters: {'limit': limit});
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getCommunityPosts({int limit = 30}) =>
+      _getCachedList('/community/posts', 'community_posts_$limit', queryParameters: {'limit': limit});
 
   Future<Map<String, dynamic>> createCommunityPost(String userId, Map<String, dynamic> data) async {
     final res = await _dio.post('/community/posts/$userId', data: data);
@@ -507,10 +637,8 @@ class PhysioApiClient {
     return Map<String, dynamic>.from(res.data as Map);
   }
 
-  Future<List<dynamic>> getClinicReports(String userId) async {
-    final res = await _dio.get('/api/clinic/reports/$userId');
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getClinicReports(String userId) =>
+      _getCachedList('/api/clinic/reports/$userId', 'clinic_reports_$userId');
 
   Future<Map<String, dynamic>> confirmClinicReport(String reportId, Map<String, dynamic> payload) async {
     final res = await _dio.post('/api/clinic/reports/$reportId/confirm', data: payload);
@@ -521,15 +649,11 @@ class PhysioApiClient {
     await _dio.delete('/api/clinic/reports/$reportId');
   }
 
-  Future<Map<String, dynamic>> getClinicMetricTrends(String userId) async {
-    final res = await _dio.get('/api/clinic/metrics/trends/$userId');
-    return Map<String, dynamic>.from(res.data as Map);
-  }
+  Future<Map<String, dynamic>> getClinicMetricTrends(String userId) =>
+      _getCachedMap('/api/clinic/metrics/trends/$userId', 'clinic_trends_$userId', fallback: const {'metrics': <dynamic>[]});
 
-  Future<List<dynamic>> getClinicNotifications(String userId) async {
-    final res = await _dio.get('/api/clinic/notifications/$userId');
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getClinicNotifications(String userId) =>
+      _getCachedList('/api/clinic/notifications/$userId', 'clinic_alerts_$userId');
 
   Future<void> markClinicNotificationRead(dynamic alertId) async {
     await _dio.patch('/api/clinic/notifications/$alertId/read');
@@ -539,20 +663,16 @@ class PhysioApiClient {
     await _dio.post('/api/clinic/seed-demo/$userId');
   }
 
-  Future<List<dynamic>> getCaseNotes(String userId) async {
-    final res = await _dio.get('/clinic/casenotes/$userId');
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getCaseNotes(String userId) =>
+      _getCachedList('/clinic/casenotes/$userId', 'clinic_notes_$userId');
 
   Future<Map<String, dynamic>> createCaseNote(String userId, String note) async {
     final res = await _dio.post('/clinic/casenotes/$userId', data: {'note': note});
     return Map<String, dynamic>.from(res.data as Map);
   }
 
-  Future<List<dynamic>> getClinicRoster({String adminKey = 'physiotwin-admin-2026'}) async {
-    final res = await _dio.get('/clinic/roster', queryParameters: {'admin_key': adminKey});
-    return List<dynamic>.from(res.data as List);
-  }
+  Future<List<dynamic>> getClinicRoster({String adminKey = 'physiotwin-admin-2026'}) =>
+      _getCachedList('/clinic/roster', 'clinic_roster', queryParameters: {'admin_key': adminKey});
 
   Future<Map<String, dynamic>> getPatientSummary(
     String userId, {
@@ -564,10 +684,8 @@ class PhysioApiClient {
 
   // ── Strain Soreness & Rehab Program Progress ──────────────────────────────
 
-  Future<Map<String, dynamic>> getMuscleSoreness(String userId) async {
-    final res = await _dio.get('/strain/soreness/$userId');
-    return Map<String, dynamic>.from(res.data as Map);
-  }
+  Future<Map<String, dynamic>> getMuscleSoreness(String userId) =>
+      _getCachedMap('/strain/soreness/$userId', 'soreness_$userId', fallback: {});
 
   Future<Map<String, dynamic>> saveMuscleSoreness(
     String userId, {
@@ -583,10 +701,8 @@ class PhysioApiClient {
     return Map<String, dynamic>.from(res.data as Map);
   }
 
-  Future<Map<String, dynamic>> getProgramProgress(String userId) async {
-    final res = await _dio.get('/programs/progress/$userId');
-    return Map<String, dynamic>.from(res.data as Map);
-  }
+  Future<Map<String, dynamic>> getProgramProgress(String userId) =>
+      _getCachedMap('/programs/progress/$userId', 'program_progress_$userId', fallback: {});
 
   Future<Map<String, dynamic>> saveProgramProgress(
     String userId,
@@ -599,22 +715,38 @@ class PhysioApiClient {
 
 final dioProvider = Provider<Dio>((ref) {
   final baseUrl = ref.watch(apiBaseUrlProvider);
+  PhysioApiClient.resetReachabilityState();
   final dio = Dio(
     BaseOptions(
       baseUrl: baseUrl,
-      connectTimeout: const Duration(seconds: 8),
-      receiveTimeout: const Duration(seconds: 12),
+      connectTimeout: const Duration(seconds: 3),
+      receiveTimeout: const Duration(seconds: 7),
       headers: const {'Content-Type': 'application/json'},
     ),
   );
   dio.interceptors.add(
     InterceptorsWrapper(
       onRequest: (options, handler) async {
+        final isReadCall =
+            options.method.toUpperCase() == 'GET' || options.extra['respectCircuitBreaker'] == true;
+        if (options.extra['bypassCircuitBreaker'] != true &&
+            isReadCall &&
+            PhysioApiClient.isTemporarilyUnreachable) {
+          handler.reject(
+            DioException.connectionError(
+              requestOptions: options,
+              reason: 'Backend host temporarily unreachable; using local SQLite cache.',
+            ),
+          );
+          return;
+        }
         try {
           if (Firebase.apps.isNotEmpty) {
             final fbUser = FirebaseAuth.instance.currentUser;
             if (fbUser != null) {
-              final token = await fbUser.getIdToken();
+              final token = await fbUser
+                  .getIdToken()
+                  .timeout(const Duration(seconds: 2), onTimeout: () => null);
               if (token != null && token.isNotEmpty) {
                 options.headers['Authorization'] = 'Bearer $token';
               }
@@ -624,6 +756,17 @@ final dioProvider = Provider<Dio>((ref) {
           // Safe fallback in offline / demo / test contexts.
         }
         handler.next(options);
+      },
+      onResponse: (response, handler) {
+        PhysioApiClient.resetReachabilityState();
+        handler.next(response);
+      },
+      onError: (e, handler) {
+        if (e.type == DioExceptionType.connectionError ||
+            e.type == DioExceptionType.connectionTimeout) {
+          PhysioApiClient.markUnreachable();
+        }
+        handler.next(e);
       },
     ),
   );

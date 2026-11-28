@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../app/theme.dart';
 import '../../core/network/dio_client.dart';
+import '../../core/storage/app_database.dart';
 import '../auth/auth_repository.dart';
 import 'avatar_provider.dart';
 import 'holo_model_3d.dart';
@@ -154,6 +155,8 @@ class _TwinScreenState extends ConsumerState<TwinScreen> {
   Map<String, double> _baseRisks = {};
   Map<String, double> _fusedRisks = {};
   Map<String, String> _confidence = {};
+  Map<String, double> _poseAngles = {};
+  Map<String, dynamic> _latestScanMeta = {};
   List<dynamic> _projections = [];
   bool _loading = true;
 
@@ -163,17 +166,19 @@ class _TwinScreenState extends ConsumerState<TwinScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
-    final uid = ref.read(authProvider).user?.uid ?? 'test-user';
-    final api = ref.read(apiClientProvider);
-
-    final dash = await api.getDashboard(uid).catchError((_) => <String, dynamic>{});
-    final proj = await api.getDynamicProjections(uid).catchError((_) => <dynamic>[]);
-
+  void _applySnapshot({
+    required Map<String, dynamic> dash,
+    required List<dynamic> proj,
+    required Map<String, dynamic> deepFull,
+    Map<String, dynamic>? localMeta,
+  }) {
     final risks = <String, double>{};
     if (dash['zone_risks'] is Map) {
       (dash['zone_risks'] as Map).forEach((k, v) {
+        if (v is num) risks[k.toString()] = v.toDouble();
+      });
+    } else if (localMeta?['zone_risks'] is Map) {
+      (localMeta!['zone_risks'] as Map).forEach((k, v) {
         if (v is num) risks[k.toString()] = v.toDouble();
       });
     }
@@ -184,30 +189,117 @@ class _TwinScreenState extends ConsumerState<TwinScreen> {
       });
     }
 
-    var fused = Map<String, double>.from(risks);
-    try {
-      final workouts = await api.getWorkouts(uid, limit: 8).catchError((_) => <dynamic>[]);
-      final weekNut = await api.getWeeklyNutrition(uid).catchError((_) => <String, dynamic>{});
-      final dyn = await api.calculateDynamicRisk(
-        risks.map((k, v) => MapEntry(k, v)),
-        {
-          'workouts': workouts,
-          'nutrition': weekNut['weekly_summary'] ?? {'history': weekNut['nutrition'] ?? []},
-        },
-      );
-      fused = dyn.map((k, v) => MapEntry(k.toString(), v is num ? v.toDouble() : (risks[k] ?? 0.0)));
-    } catch (_) {
-      // Keep base risks if dynamic-risk endpoint unreachable.
+    final poseAngles = <String, double>{};
+    final deepM = deepFull['metrics'] as Map?;
+    if (deepM != null) {
+      void addNum(String targetKey, String metricKey) {
+        final v = deepM[metricKey];
+        if (v is num) poseAngles[targetKey] = v.toDouble();
+      }
+      addNum('Shoulder Tilt', 'shoulder_tilt_deg');
+      addNum('Hip Tilt', 'hip_tilt_deg');
+      addNum('Head Forward', 'head_forward_deg');
+      addNum('Knee Valgus', 'knee_valgus_deg');
+      addNum('Trunk Lean', 'trunk_lean_deg');
+      addNum('ROM', 'rom_deg');
+    }
+    final avAngles = ref.read(avatarProvider).lastScanAngles;
+    if (poseAngles.isEmpty && avAngles.isNotEmpty) {
+      poseAngles.addAll(avAngles);
+    } else if (poseAngles.isEmpty && localMeta?['angles'] is Map) {
+      (localMeta!['angles'] as Map).forEach((k, v) {
+        if (v is num) poseAngles[k.toString()] = v.toDouble();
+      });
     }
 
+    String? bestZone = _selectedZone;
+    if (risks.isNotEmpty) {
+      final sorted = risks.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+      if (sorted.first.value > 0 && (bestZone == null || (risks[bestZone] ?? 0) == 0)) {
+        bestZone = sorted.first.key;
+      }
+    }
+
+    setState(() {
+      _baseRisks = risks;
+      _fusedRisks = Map<String, double>.from(risks);
+      _confidence = conf;
+      _poseAngles = poseAngles;
+      _latestScanMeta = {
+        if (localMeta != null) ...localMeta,
+        if (deepM != null) ...deepM,
+      };
+      _projections = proj;
+      _selectedZone = bestZone;
+      _loading = false;
+    });
+  }
+
+  Future<void> _load({bool forceRefresh = false}) async {
+    final uid = ref.read(authProvider).user?.uid ?? 'test-user';
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+
+    // 1. Immediate SQLite cache hydration (renders 3D mesh in <30ms offline or online).
+    final cachedDash = await AppDatabase.instance.getCache<Map<String, dynamic>>('dashboard_$uid');
+    final cachedProj = await AppDatabase.instance.getCache<List<dynamic>>('projections_$uid') ?? <dynamic>[];
+    final cachedMetrics = await AppDatabase.instance.getCache<Map<String, dynamic>>('latest_deep_metrics_$uid');
+    final localMeta = await AppDatabase.instance.getCache<Map<String, dynamic>>('latest_scan_meta_$uid');
+
     if (mounted) {
-      setState(() {
-        _baseRisks = risks;
-        _fusedRisks = fused;
-        _confidence = conf;
-        _projections = proj;
-        _loading = false;
-      });
+      _applySnapshot(
+        dash: cachedDash ?? const <String, dynamic>{},
+        proj: cachedProj,
+        deepFull: cachedMetrics != null ? {'metrics': cachedMetrics} : const <String, dynamic>{},
+        localMeta: localMeta,
+      );
+    }
+
+    // 2. Parallel background refresh without blocking 3D canvas render.
+    try {
+      final results = await Future.wait([
+        api.getDashboard(uid).catchError((_) => <String, dynamic>{}),
+        api.getDynamicProjections(uid).catchError((_) => <dynamic>[]),
+        api.getDeepInsightsFull(uid).catchError((_) => <String, dynamic>{}),
+      ]);
+      final dash = results[0] as Map<String, dynamic>;
+      final proj = results[1] as List<dynamic>;
+      final deepFull = results[2] as Map<String, dynamic>;
+      if (!mounted) return;
+      if (dash.isNotEmpty || proj.isNotEmpty || deepFull.isNotEmpty) {
+        _applySnapshot(
+          dash: dash.isNotEmpty ? dash : (cachedDash ?? const <String, dynamic>{}),
+          proj: proj.isNotEmpty ? proj : cachedProj,
+          deepFull: deepFull,
+          localMeta: localMeta,
+        );
+      }
+
+      // Dynamic workout + nutrition load fusion (non-blocking).
+      if (_baseRisks.isNotEmpty) {
+        final fusionInputs = await Future.wait([
+          api.getWorkouts(uid, limit: 8).catchError((_) => <dynamic>[]),
+          api.getWeeklyNutrition(uid).catchError((_) => <String, dynamic>{}),
+        ]);
+        final workouts = fusionInputs[0] as List<dynamic>;
+        final weekNut = fusionInputs[1] as Map<String, dynamic>;
+        final dyn = await api.calculateDynamicRisk(
+          _baseRisks.map((k, v) => MapEntry(k, v)),
+          {
+            'workouts': workouts,
+            'nutrition': weekNut['weekly_summary'] ?? {'history': weekNut['nutrition'] ?? []},
+          },
+        );
+        if (mounted) {
+          setState(() {
+            _fusedRisks = dyn.map(
+              (k, v) => MapEntry(k.toString(), v is num ? v.toDouble() : (_baseRisks[k] ?? 0.0)),
+            );
+          });
+        }
+      }
+    } catch (_) {
+      if (mounted && _loading) setState(() => _loading = false);
     }
   }
 
@@ -224,12 +316,21 @@ class _TwinScreenState extends ConsumerState<TwinScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(scanRevisionProvider, (_, _) => _load(forceRefresh: true));
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
     final avatar = ref.watch(avatarProvider);
     final risks = _activeRisks();
+    final effectivePoseAngles = _poseAngles.isNotEmpty ? _poseAngles : avatar.lastScanAngles;
     final zoneMeta = _selectedZone != null ? _kDetailedZoneMeta[_selectedZone!] : null;
+    final latestTask = _latestScanMeta['task_type']?.toString() ?? avatar.lastTaskType;
+    final latestSym = _latestScanMeta['bilateral_symmetry']?.toString();
+    final latestGrf = _latestScanMeta['ground_reaction_force_bw']?.toString();
+    final latestRom = (_poseAngles['ROM'] ?? avatar.lastScanAngles['ROM']);
 
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: () => _load(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -246,7 +347,34 @@ class _TwinScreenState extends ConsumerState<TwinScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          if (latestTask != null && latestTask.isNotEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.cyan.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: AppColors.cyan.withValues(alpha: 0.30)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.sensors_rounded, color: AppColors.cyan, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '$latestTask · ${latestRom != null ? 'ROM ${latestRom.round()}° · ' : ''}${latestSym != null ? 'Sym $latestSym' : 'Synced'}${latestGrf != null ? ' · GRF $latestGrf' : ''}',
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => context.go('/capture'),
+                    style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                    child: const Text('New Scan', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800)),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 10),
           if (_mode == 'projection' && _projections.isNotEmpty)
             Card(
               child: Padding(
@@ -294,6 +422,7 @@ class _TwinScreenState extends ConsumerState<TwinScreen> {
                   : HoloModel3DViewport(
                       riskData: risks,
                       confidenceData: _confidence,
+                      poseAngles: effectivePoseAngles,
                       selectedZone: _selectedZone,
                       onZoneClick: (z) => setState(() => _selectedZone = z),
                       userHeightCm: avatar.userHeightCm ?? 178,
@@ -325,6 +454,16 @@ class _TwinScreenState extends ConsumerState<TwinScreen> {
                       ],
                     ),
                     if (zoneMeta != null) ...[
+                      if (effectivePoseAngles.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          'Measured Scan Telemetry — Shoulder ${(effectivePoseAngles['Shoulder Tilt'] ?? 0).toStringAsFixed(1)}° · '
+                          'Hip ${(effectivePoseAngles['Hip Tilt'] ?? 0).toStringAsFixed(1)}° · '
+                          'Valgus ${(effectivePoseAngles['Knee Valgus'] ?? 0).toStringAsFixed(1)}° · '
+                          'Trunk ${(effectivePoseAngles['Trunk Lean'] ?? 0).toStringAsFixed(1)}°',
+                          style: const TextStyle(fontSize: 11.5, color: AppColors.cyan, fontWeight: FontWeight.w700),
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       Text(zoneMeta['injuries']!, style: const TextStyle(color: AppColors.amber, fontWeight: FontWeight.w700, fontSize: 12)),
                       const SizedBox(height: 6),

@@ -30,15 +30,31 @@ class _VitalsScreenState extends ConsumerState<VitalsScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+
+    final localFuture = AppDatabase.instance.getLocalVitals(uid);
+    final cachedLatest = await api.readLocalCache<Map<String, dynamic>>('wearable_latest_$uid');
+    final cachedHist = await api.readLocalCache<List<dynamic>>('wearable_history_${uid}_10');
+    final localRows = await localFuture;
+
+    if (mounted && (localRows.isNotEmpty || cachedLatest != null || cachedHist != null)) {
+      setState(() {
+        if (cachedLatest != null) _latest = cachedLatest;
+        if (cachedHist != null) _history = cachedHist;
+        _localReadings = localRows.map(VitalReadingModel.fromDb).toList();
+        _loading = false;
+      });
+    } else if (_latest == null && mounted) {
+      setState(() => _loading = true);
+    }
 
     try {
       final results = await Future.wait([
-        api.getLatestWearable(uid).catchError((_) => <String, dynamic>{'source': 'not_synced'}),
-        api.getWearableHistory(uid, limit: 10).catchError((_) => <dynamic>[]),
+        api.getLatestWearable(uid).catchError((_) => cachedLatest ?? <String, dynamic>{'source': 'not_synced'}),
+        api.getWearableHistory(uid, limit: 10).catchError((_) => cachedHist ?? <dynamic>[]),
         AppDatabase.instance.getLocalVitals(uid),
       ]);
       if (!mounted) return;

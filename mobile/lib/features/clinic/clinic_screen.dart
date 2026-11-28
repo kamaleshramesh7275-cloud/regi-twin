@@ -34,32 +34,52 @@ class _ClinicScreenState extends ConsumerState<ClinicScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
 
-    final results = await Future.wait([
-      api.getClinicReports(uid).catchError((_) => <dynamic>[]),
-      api.getClinicMetricTrends(uid).catchError((_) => <String, dynamic>{'metrics': <dynamic>[]}),
-      api.getClinicNotifications(uid).catchError((_) => <dynamic>[]),
-      api.getCaseNotes(uid).catchError((_) => <dynamic>[]),
-    ]);
+    final cachedReports = await api.readLocalCache<List<dynamic>>('clinic_reports_$uid');
+    final cachedTrends = await api.readLocalCache<Map<String, dynamic>>('clinic_trends_$uid');
+    final cachedAlerts = await api.readLocalCache<List<dynamic>>('clinic_alerts_$uid');
+    final cachedNotes = await api.readLocalCache<List<dynamic>>('clinic_notes_$uid');
+    if (mounted && (cachedReports != null || cachedTrends != null || cachedAlerts != null || cachedNotes != null)) {
+      setState(() {
+        if (cachedReports != null) _reports = cachedReports;
+        if (cachedTrends != null) _trends = (cachedTrends['metrics'] as List?) ?? [];
+        if (cachedAlerts != null) _alerts = cachedAlerts;
+        if (cachedNotes != null) _notes = cachedNotes;
+        _loading = false;
+      });
+    } else if (mounted && _reports.isEmpty && _trends.isEmpty && _notes.isEmpty) {
+      setState(() => _loading = true);
+    }
 
-    if (!mounted) return;
-    final reports = results[0] as List<dynamic>;
-    final pending = reports.cast<Map>().where((r) => r['status'] == 'pending_review').toList();
+    try {
+      final results = await Future.wait([
+        api.getClinicReports(uid).catchError((_) => cachedReports ?? <dynamic>[]),
+        api.getClinicMetricTrends(uid).catchError((_) => cachedTrends ?? <String, dynamic>{'metrics': <dynamic>[]}),
+        api.getClinicNotifications(uid).catchError((_) => cachedAlerts ?? <dynamic>[]),
+        api.getCaseNotes(uid).catchError((_) => cachedNotes ?? <dynamic>[]),
+      ]);
 
-    setState(() {
-      _reports = reports;
-      _trends = ((results[1] as Map)['metrics'] as List?) ?? [];
-      _alerts = results[2] as List<dynamic>;
-      _notes = results[3] as List<dynamic>;
-      if (_activeReview == null && pending.isNotEmpty) {
-        _activeReview = Map<String, dynamic>.from(pending.first);
-      }
-      _loading = false;
-    });
+      if (!mounted) return;
+      final reports = results[0] as List<dynamic>;
+      final pending = reports.cast<Map>().where((r) => r['status'] == 'pending_review').toList();
+
+      setState(() {
+        _reports = reports;
+        _trends = ((results[1] as Map)['metrics'] as List?) ?? [];
+        _alerts = results[2] as List<dynamic>;
+        _notes = results[3] as List<dynamic>;
+        if (_activeReview == null && pending.isNotEmpty) {
+          _activeReview = Map<String, dynamic>.from(pending.first);
+        }
+        _loading = false;
+      });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
   }
 
   Future<void> _uploadFile(File file) async {
@@ -162,8 +182,11 @@ class _ClinicScreenState extends ConsumerState<ClinicScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: () => _load(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [

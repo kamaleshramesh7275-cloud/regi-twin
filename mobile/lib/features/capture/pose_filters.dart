@@ -180,6 +180,31 @@ class PoseMath {
     return (lAnkle.x - rAnkle.x).abs() / pelvisWidth;
   }
 
+  /// Estimates frontal-plane medial knee valgus collapse in degrees using the peak inward
+  /// deviation of the knee relative to the hip-ankle mechanical axis.
+  static double kneeValgusCollapseDegrees(
+    PoseLandmark lHip,
+    PoseLandmark rHip,
+    PoseLandmark lKnee,
+    PoseLandmark rKnee,
+    PoseLandmark lAnkle,
+    PoseLandmark rAnkle,
+  ) {
+    final pelvisWidth = (lHip.x - rHip.x).abs().clamp(16.0, 2000.0);
+    final leftExpectedX = (lHip.x + lAnkle.x) * 0.5;
+    final rightExpectedX = (rHip.x + rAnkle.x) * 0.5;
+
+    // Medially collapsed knee shifts toward the opposite side
+    final leftCenterSign = rHip.x >= lHip.x ? 1.0 : -1.0;
+    final rightCenterSign = -leftCenterSign;
+    final lMedialShift = ((lKnee.x - leftExpectedX) * leftCenterSign).clamp(0.0, pelvisWidth);
+    final rMedialShift = ((rKnee.x - rightExpectedX) * rightCenterSign).clamp(0.0, pelvisWidth);
+    final maxRatio = math.max(lMedialShift, rMedialShift) / pelvisWidth;
+    final frontalDeg = (math.atan(maxRatio * 0.85) * 180.0 / math.pi).clamp(0.0, 35.0);
+    final asymDeg = ((calculateAngle3D(lHip, lKnee, lAnkle) - calculateAngle3D(rHip, rKnee, rAnkle)).abs() * 0.25).clamp(0.0, 20.0);
+    return math.max(frontalDeg, asymDeg);
+  }
+
   /// Summarizes tracking confidence and provides real-time camera framing guidance.
   static FramingAssessment assessFraming(Pose? pose) {
     if (pose == null || pose.landmarks.isEmpty) {

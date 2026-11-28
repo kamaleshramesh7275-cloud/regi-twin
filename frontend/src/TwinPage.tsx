@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Link, useLocation } from "wouter";
 import {
   Activity, Camera, History, Clock, Brain, Settings, User,
@@ -116,7 +116,7 @@ export default function TwinPage() {
   const mode = rawMode === "twin" ? "active" : rawMode;
 
   const { user, googleFitToken } = useAuth();
-  const { userSex, setUserSex, setUserHeight, setUserWeight } = useAvatar();
+  const { userSex, userWeight, setUserSex, setUserHeight, setUserWeight } = useAvatar();
   const { regionalInsights, systemicInsights, isLoading: insightsLoading } = useClinicInsights();
   
   const [showCaptureToast, setShowCaptureToast] = useState(() => window.location.search.includes("captured=true"));
@@ -142,26 +142,16 @@ export default function TwinPage() {
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [isDeletingHistory, setIsDeletingHistory] = useState(false);
   const [scanFilter, setScanFilter] = useState<"biceps-curls" | "squats" | "all">("all");
-  const [deepMetrics, setDeepMetrics] = useState<Record<string, string>>({});
+  const [deepMetrics, setDeepMetrics] = useState<Record<string, any>>({});
+  const [deepTelemetry, setDeepTelemetry] = useState<any>(null);
+  const [dynamicRisk, setDynamicRisk] = useState<ZoneRisk | null>(null);
 
-  useEffect(() => {
-    const uid = user?.uid || auth.currentUser?.uid || "demo_user";
-    api.getDeepInsights(uid).then(res => {
-      if (res && res.metrics) {
-        setDeepMetrics(res.metrics);
-        if (res.metrics.task_type) {
-          const t = res.metrics.task_type.toLowerCase();
-          if (t.includes("bicep") || t.includes("curl")) setScanFilter("biceps-curls");
-          else if (t.includes("squat")) setScanFilter("squats");
-        }
-      }
-    }).catch(() => {});
-  }, [user]);
+  const resolvedUid = user?.uid || auth.currentUser?.uid || "dev-athlete";
 
   const handleDeleteHistory = async () => {
     setIsDeletingHistory(true);
     try {
-      const uid = user?.uid || auth.currentUser?.uid || "demo_user";
+      const uid = resolvedUid;
       await api.deleteCaptureHistory(uid);
       if (uid !== "demo_user") {
         await api.deleteCaptureHistory("demo_user").catch(() => {});
@@ -186,6 +176,7 @@ export default function TwinPage() {
       setHistoryData([]);
       setDynamicRisk(null);
       setDeepMetrics({});
+      setDeepTelemetry(null);
       setLiveRisk({
         head: 0, neck: 0, chest: 0, lumbar: 0,
         left_shoulder: 0, right_shoulder: 0, left_arm: 0, right_arm: 0,
@@ -214,109 +205,140 @@ export default function TwinPage() {
 
   const aggregatedSummary = aggregateHeatSources(activeHeatSources);
 
-  // Map aggregated heat field severity percentages to dynamic risk map
+  // Merge backend risk + aggregated heat sources cleanly without losing lower/upper zone risks
   const aggregatedRiskMap: ZoneRisk = { ...liveRisk };
   for (const [zKey, summary] of Object.entries(aggregatedSummary)) {
-    aggregatedRiskMap[zKey as ZoneId] = summary.riskPercentage;
+    const k = zKey as ZoneId;
+    aggregatedRiskMap[k] = Math.max(aggregatedRiskMap[k] ?? 0, summary.riskPercentage);
   }
 
-  // Fetch Dashboard, History, and Projections from real API
-  useEffect(() => {
-    const loadData = async () => {
-      try {
-        const uid = user?.uid || "demo_user";
-        const [dash, hist, proj] = await Promise.all([
-          api.getDashboard(uid).catch(e => { console.error(e); return { zone_risks: {} }; }),
-          api.getSessionHistory(uid).catch(e => { console.error(e); return []; }),
-          api.getDynamicProjections(uid).catch(e => { console.error(e); return []; }),
-        ]);
+  // Fetch Dashboard, History, Projections, and Deep Insights from real API
+  const loadData = useCallback(async () => {
+    try {
+      const uid = resolvedUid;
+      const [dash, hist, proj, deep] = await Promise.all([
+        api.getDashboard(uid).catch(e => { console.error(e); return { zone_risks: {} }; }),
+        api.getSessionHistory(uid).catch(e => { console.error(e); return []; }),
+        api.getDynamicProjections(uid).catch(e => { console.error(e); return []; }),
+        api.getDeepInsights(uid).catch(() => null),
+      ]);
 
-        let initialRisk: ZoneRisk = dash.zone_risks || {};
-
-        // Ingest recent local posture scan if available in sessionStorage
-        const rawLastSession = sessionStorage.getItem("lastSession");
-        if (rawLastSession) {
-          try {
-            const ls = JSON.parse(rawLastSession);
-            const ingested: ZoneRisk = { ...initialRisk };
-            const summaryParts: string[] = [];
-
-            if (ls.postureScore !== undefined) {
-              summaryParts.push(`Posture Score: ${ls.postureScore}/100`);
-            }
-            if (ls.shoulderTilt !== undefined) {
-              const shoulderRisk = Math.min(100, Math.round(35 + (ls.shoulderTilt || 0) * 8.5));
-              ingested.left_shoulder = shoulderRisk;
-              ingested.right_shoulder = Math.max(25, shoulderRisk - 5);
-              summaryParts.push(`Shoulder Tilt: ${ls.shoulderTilt.toFixed(1)}°`);
-            }
-            if (ls.hipTilt !== undefined) {
-              const hipRisk = Math.min(100, Math.round(30 + (ls.hipTilt || 0) * 9.5));
-              ingested.left_hip = hipRisk;
-              ingested.right_hip = Math.max(20, hipRisk - 5);
-              ingested.lumbar = Math.min(100, Math.round(35 + (ls.hipTilt || 0) * 11));
-              summaryParts.push(`Hip Tilt: ${ls.hipTilt.toFixed(1)}°`);
-            }
-            if (ls.headForward !== undefined) {
-              ingested.neck = Math.min(100, Math.round(40 + (ls.headForward || 0) * 11.5));
-              summaryParts.push(`Head Shift: ${ls.headForward.toFixed(1)}cm`);
-            }
-            if (ls.rom !== undefined) {
-              if (ls.rom < 85 || (ls.symmetry && ls.symmetry < 0.90)) {
-                ingested.left_knee = Math.min(100, Math.round(75 + (1 - (ls.symmetry || 0.95)) * 100));
-                ingested.right_knee = Math.min(100, Math.round(60 + (1 - (ls.symmetry || 0.95)) * 80));
-                ingested.left_thigh = Math.min(100, Math.round(65 + (1 - (ls.symmetry || 0.95)) * 90));
-              }
-              summaryParts.push(`Knee ROM: ${Math.round(ls.rom)}°`);
-            }
-
-            initialRisk = ingested;
-            if (summaryParts.length > 0) {
-              setScanIngestSummary(summaryParts.join(" · "));
-            }
-          } catch (e) {
-            console.error("Failed parsing lastSession from sessionStorage", e);
-          }
+      if (deep?.metrics) {
+        setDeepMetrics(deep.metrics);
+        if (deep.metrics.task_type) {
+          const t = String(deep.metrics.task_type).toLowerCase();
+          if (t.includes("bicep") || t.includes("curl")) setScanFilter("biceps-curls");
+          else if (t.includes("squat")) setScanFilter("squats");
+          else setScanFilter("all");
         }
-
-        if (initialRisk) {
-          setLiveRisk(initialRisk);
-          const highest = Object.entries(initialRisk)
-            .filter(([_, v]) => typeof v === "number" && (v as number) > 0)
-            .sort((a, b) => (b[1] as number) - (a[1] as number))[0];
-          if (highest && highest[0]) {
-            setSelectedZone(highest[0] as ZoneId);
-          }
-        }
-        if (dash.zone_confidence) {
-          setLiveConfidence(dash.zone_confidence);
-        }
-        
-        if (!userSex) setUserSex("Male");
-        setUserHeight(178);
-        setUserWeight(75);
-
-        if (hist && hist.length > 0) {
-          setHistoryData(hist.reverse());
-          setHistCursor(hist.length - 1);
-        }
-        if (proj && proj.length > 0) {
-          setProjections(proj);
-        }
-      } catch (e) {
-        console.error("Failed to fetch Twin data", e);
+      } else {
+        setDeepMetrics({});
       }
-    };
-    loadData();
-  }, [user, selfReportTrigger]);
+      setDeepTelemetry(deep?.telemetry || null);
 
-  const [dynamicRisk, setDynamicRisk] = useState<ZoneRisk | null>(null);
+      const initialRisk: ZoneRisk = { ...(dash.zone_risks || {}) };
+
+      // Merge recent local posture scan if available in sessionStorage
+      const rawLastSession = sessionStorage.getItem("lastSession");
+      if (rawLastSession) {
+        try {
+          const ls = JSON.parse(rawLastSession);
+          const summaryParts: string[] = [];
+
+          if (ls.postureScore !== undefined) {
+            summaryParts.push(`Posture Score: ${ls.postureScore}/100`);
+          }
+          if (ls.shoulderTilt !== undefined) {
+            const shoulderRisk = Math.min(100, Math.round(ls.shoulderTilt * 8.5));
+            initialRisk.left_shoulder = Math.max(initialRisk.left_shoulder ?? 0, shoulderRisk);
+            initialRisk.right_shoulder = Math.max(initialRisk.right_shoulder ?? 0, Math.max(0, shoulderRisk - 5));
+            summaryParts.push(`Shoulder Tilt: ${Number(ls.shoulderTilt).toFixed(1)}°`);
+          }
+          if (ls.hipTilt !== undefined) {
+            const hipRisk = Math.min(100, Math.round(ls.hipTilt * 9.5));
+            initialRisk.left_hip = Math.max(initialRisk.left_hip ?? 0, hipRisk);
+            initialRisk.right_hip = Math.max(initialRisk.right_hip ?? 0, Math.max(0, hipRisk - 5));
+            initialRisk.lumbar = Math.max(initialRisk.lumbar ?? 0, Math.min(100, Math.round(ls.hipTilt * 11)));
+            summaryParts.push(`Hip Tilt: ${Number(ls.hipTilt).toFixed(1)}°`);
+          }
+          if (ls.headForward !== undefined) {
+            initialRisk.neck = Math.max(initialRisk.neck ?? 0, Math.min(100, Math.round(ls.headForward * 10.5)));
+            summaryParts.push(`Head Shift: ${Number(ls.headForward).toFixed(1)}cm`);
+          }
+          if (ls.rom !== undefined) {
+            if (ls.rom < 85 || (ls.symmetry && ls.symmetry < 0.90)) {
+              const asymStrain = Math.round((1 - (ls.symmetry || 0.95)) * 120);
+              initialRisk.left_knee = Math.max(initialRisk.left_knee ?? 0, Math.min(100, 45 + asymStrain));
+              initialRisk.right_knee = Math.max(initialRisk.right_knee ?? 0, Math.min(100, 35 + Math.round(asymStrain * 0.8)));
+              initialRisk.left_thigh = Math.max(initialRisk.left_thigh ?? 0, Math.min(100, 38 + Math.round(asymStrain * 0.85)));
+            }
+            summaryParts.push(`ROM: ${Math.round(ls.rom)}°`);
+          }
+
+          if (summaryParts.length > 0) {
+            setScanIngestSummary(summaryParts.join(" · "));
+          }
+        } catch (e) {
+          console.error("Failed parsing lastSession from sessionStorage", e);
+        }
+      }
+
+      setLiveRisk(initialRisk);
+      const highest = Object.entries(initialRisk)
+        .filter(([_, v]) => typeof v === "number" && (v as number) > 0)
+        .sort((a, b) => (b[1] as number) - (a[1] as number))[0];
+      if (highest && highest[0]) {
+        setSelectedZone(prev => prev ?? (highest[0] as ZoneId));
+      }
+
+      if (dash.zone_confidence) {
+        setLiveConfidence(dash.zone_confidence);
+      }
+
+      if (!userSex) setUserSex("Male");
+      api.getUserProfile(uid).then((u) => {
+        if (u) {
+          if (u.height) setUserHeight(Number(u.height));
+          if (u.weight) setUserWeight(Number(u.weight));
+          if (u.sex) setUserSex(String(u.sex));
+        }
+      }).catch(() => {});
+
+      if (hist && hist.length > 0) {
+        setHistoryData([...hist].reverse());
+        setHistCursor(hist.length - 1);
+      } else {
+        setHistoryData([]);
+      }
+      if (proj && proj.length > 0) {
+        setProjections(proj);
+      }
+    } catch (e) {
+      console.error("Failed to fetch Twin data", e);
+    }
+  }, [resolvedUid, userSex, setUserHeight, setUserSex, setUserWeight]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData, selfReportTrigger]);
+
+  useEffect(() => {
+    const onUpdated = () => {
+      setDynamicRisk(null);
+      loadData();
+    };
+    window.addEventListener("twin_data_updated", onUpdated);
+    window.addEventListener("twin_data_deleted", onUpdated);
+    return () => {
+      window.removeEventListener("twin_data_updated", onUpdated);
+      window.removeEventListener("twin_data_deleted", onUpdated);
+    };
+  }, [loadData]);
 
   const handleSyncFit = async () => {
     setIsSyncing(true);
     try {
-      const uid = user?.uid || "demo_user";
-      const data = await fetchGoogleHealthData(uid);
+      const data = await fetchGoogleHealthData(resolvedUid);
       const updatedRisk = await api.calculateDynamicRisk(liveRisk, data);
       
       setDynamicRisk(updatedRisk);
@@ -346,113 +368,144 @@ export default function TwinPage() {
   const basicMeta  = selectedZone ? ZONE_META[selectedZone] : undefined;
   const zoneRisk   = selectedZone ? (displayRisk[selectedZone] ?? 0) : 0;
 
-  // ── Dynamic Biomechanical Telemetry Calculation ──────────────
-  const activeLatestCapture = captureHistoryStore.getLatest();
+  // ── Dynamic Biomechanical Telemetry Calculation (prefer real backend telemetry) ──
+  const activeLatestCapture = captureHistoryStore.getLatest(resolvedUid);
   const activeZoneRisk = selectedZone ? (displayRisk[selectedZone] ?? 0) : 0;
-  const isCleanState = Object.keys(aggregatedSummary).length === 0 && !lastSessionObj && !activeLatestCapture;
+  const maxAnyRisk = Math.max(0, ...Object.values(displayRisk).map(v => Number(v || 0)));
+  const isCleanState =
+    Object.keys(aggregatedSummary).length === 0 &&
+    !lastSessionObj &&
+    !activeLatestCapture &&
+    !deepTelemetry &&
+    maxAnyRisk === 0;
 
   // 1. Dynamic Bilateral Symmetry Radar Joints
-  const dynamicSymmetryJoints = isCleanState
-    ? [
-        { jointName: "Hip Extension", leftAngle: 45, rightAngle: 45, leftVelocity: 120, rightVelocity: 120, unit: "deg" },
-        { jointName: "Knee Flexion", leftAngle: 125, rightAngle: 125, leftVelocity: 220, rightVelocity: 220, unit: "deg" },
-        { jointName: "Ankle Dorsiflexion", leftAngle: 22, rightAngle: 22, leftVelocity: 90, rightVelocity: 90, unit: "deg" },
-        { jointName: "Valgus Deviation", leftAngle: 1.2, rightAngle: 1.2, leftVelocity: 15, rightVelocity: 15, unit: "deg" },
-      ]
-    : [
-        {
-          jointName: scanFilter === "biceps-curls" ? "Elbow Flexion" : "Hip Extension",
-          leftAngle: Math.round(42 - (activeZoneRisk * 0.15)),
-          rightAngle: Math.round(48 + (activeZoneRisk * 0.08)),
-          leftVelocity: Math.round(110 + (activeZoneRisk * 0.5)),
-          rightVelocity: Math.round(135 + (activeZoneRisk * 0.4)),
-          unit: "deg"
-        },
-        {
-          jointName: scanFilter === "biceps-curls" ? "Shoulder Elevation" : "Knee Flexion",
-          leftAngle: Math.round(115 - (activeZoneRisk * 0.25)),
-          rightAngle: Math.round(128 + (activeZoneRisk * 0.1)),
-          leftVelocity: Math.round(210 + (activeZoneRisk * 0.8)),
-          rightVelocity: Math.round(260 + (activeZoneRisk * 0.5)),
-          unit: "deg"
-        },
-        {
-          jointName: scanFilter === "biceps-curls" ? "Wrist Pronation" : "Ankle Dorsiflexion",
-          leftAngle: Math.max(10, Math.round(18 - (activeZoneRisk * 0.1))),
-          rightAngle: Math.round(24 + (activeZoneRisk * 0.05)),
-          leftVelocity: Math.round(85 + (activeZoneRisk * 0.3)),
-          rightVelocity: Math.round(95 + (activeZoneRisk * 0.2)),
-          unit: "deg"
-        },
-        {
-          jointName: scanFilter === "biceps-curls" ? "Elbow Flare" : "Valgus Deviation",
-          leftAngle: parseFloat((2.1 + (activeZoneRisk * 0.08)).toFixed(1)),
-          rightAngle: parseFloat((1.5 + (activeZoneRisk * 0.02)).toFixed(1)),
-          leftVelocity: Math.round(45 + (activeZoneRisk * 1.2)),
-          rightVelocity: Math.round(35 + (activeZoneRisk * 0.3)),
-          unit: "deg"
-        },
-      ];
+  const dynamicSymmetryJoints =
+    Array.isArray(deepTelemetry?.joints) && deepTelemetry.joints.length > 0
+      ? deepTelemetry.joints
+      : isCleanState
+        ? [
+            { jointName: "Hip Extension", leftAngle: 0, rightAngle: 0, leftVelocity: 0, rightVelocity: 0, unit: "deg" },
+            { jointName: "Knee Flexion", leftAngle: 0, rightAngle: 0, leftVelocity: 0, rightVelocity: 0, unit: "deg" },
+            { jointName: "Shoulder Level", leftAngle: 0, rightAngle: 0, leftVelocity: 0, rightVelocity: 0, unit: "deg" },
+            { jointName: "Valgus Deviation", leftAngle: 0, rightAngle: 0, leftVelocity: 0, rightVelocity: 0, unit: "deg" },
+          ]
+        : [
+            {
+              jointName: scanFilter === "biceps-curls" ? "Elbow Flexion" : "Hip Level",
+              leftAngle: Math.round(deepMetrics?.rom_deg ? Number(deepMetrics.rom_deg) * 0.45 : 42 - (activeZoneRisk * 0.15)),
+              rightAngle: Math.round(deepMetrics?.rom_deg ? Number(deepMetrics.rom_deg) * 0.48 : 48 + (activeZoneRisk * 0.08)),
+              leftVelocity: Math.round(110 + (activeZoneRisk * 0.5)),
+              rightVelocity: Math.round(135 + (activeZoneRisk * 0.4)),
+              unit: "deg"
+            },
+            {
+              jointName: scanFilter === "biceps-curls" ? "Shoulder Elevation" : "Knee Flexion",
+              leftAngle: Math.round(deepMetrics?.rom_deg ?? (115 - (activeZoneRisk * 0.25))),
+              rightAngle: Math.round((deepMetrics?.rom_deg ?? 128) * 0.96),
+              leftVelocity: Math.round(210 + (activeZoneRisk * 0.8)),
+              rightVelocity: Math.round(240 + (activeZoneRisk * 0.5)),
+              unit: "deg"
+            },
+            {
+              jointName: "Shoulder Alignment",
+              leftAngle: parseFloat(Number(deepMetrics?.shoulder_tilt_deg ?? lastSessionObj?.shoulderTilt ?? 0).toFixed(1)),
+              rightAngle: parseFloat((Number(deepMetrics?.shoulder_tilt_deg ?? lastSessionObj?.shoulderTilt ?? 0) * 0.85).toFixed(1)),
+              leftVelocity: 38,
+              rightVelocity: 36,
+              unit: "deg"
+            },
+            {
+              jointName: scanFilter === "biceps-curls" ? "Elbow Flare" : "Valgus Deviation",
+              leftAngle: parseFloat(Number(deepMetrics?.knee_valgus_deg ?? (1.2 + (activeZoneRisk * 0.08))).toFixed(1)),
+              rightAngle: parseFloat((Number(deepMetrics?.knee_valgus_deg ?? (1.0 + (activeZoneRisk * 0.03))) * 0.8).toFixed(1)),
+              leftVelocity: Math.round(activeLatestCapture?.valgusVelocity ?? (35 + activeZoneRisk * 1.1)),
+              rightVelocity: Math.round((activeLatestCapture?.valgusVelocity ?? (35 + activeZoneRisk)) * 0.75),
+              unit: "deg"
+            },
+          ];
 
   // 2. Dynamic GRF Estimator Panel
-  const userWeightKg = 74;
-  const dynamicPeakAccY = isCleanState
-    ? 0.5 // m/s^2 (clean baseline 1.05x BW)
-    : parseFloat((2.5 + (activeZoneRisk * 0.22) + (lastSessionObj?.hipTilt ? lastSessionObj.hipTilt * 0.8 : 0)).toFixed(1));
+  const userWeightKg = Number(deepTelemetry?.user_weight_kg ?? deepMetrics?.body_mass_kg ?? userWeight ?? 72);
+  const dynamicPeakAccY =
+    deepTelemetry?.peak_acc_y !== undefined
+      ? Number(deepTelemetry.peak_acc_y)
+      : isCleanState
+        ? 0
+        : parseFloat((2.1 + (activeZoneRisk * 0.18) + (lastSessionObj?.hipTilt ? lastSessionObj.hipTilt * 0.6 : 0)).toFixed(1));
 
   // 3. Dynamic Spinal Segmentation View
-  const cervicalAngle = isCleanState ? 10 : Math.round(14 + (displayRisk.neck ?? 0) * 0.2);
-  const thoracicAngle = isCleanState ? 25 : Math.round(32 + (displayRisk.chest ?? 0) * 0.2);
-  const lumbarAngle = isCleanState ? 18 : Math.round(20 + (displayRisk.lumbar ?? 0) * 0.28);
+  const cervicalAngle = isCleanState ? 0 : Math.round(Number(deepMetrics?.head_forward_deg ?? 8) + (displayRisk.neck ?? 0) * 0.15);
+  const thoracicAngle = isCleanState ? 0 : Math.round(22 + Number(deepMetrics?.trunk_lean_deg ?? 4) + (displayRisk.chest ?? 0) * 0.15);
+  const lumbarAngle = isCleanState ? 0 : Math.round(16 + Number(deepMetrics?.hip_tilt_deg ?? 2) + (displayRisk.lumbar ?? 0) * 0.22);
 
-  const dynamicSpinalSegments: SpinalSegmentData[] = [
-    {
-      region: "Cervical (Neck)",
-      currentAngle: cervicalAngle,
-      optimalRange: "0° - 15°",
-      status: cervicalAngle > 18 ? "Warning" : cervicalAngle > 15 ? "Watch" : "Optimal",
-      description: cervicalAngle > 15 ? `Forward head displacement detected (${cervicalAngle}° tilt).` : "Optimal cervical alignment."
-    },
-    {
-      region: "Thoracic (Upper Back)",
-      currentAngle: thoracicAngle,
-      optimalRange: "20° - 40°",
-      status: thoracicAngle > 42 ? "Warning" : thoracicAngle > 36 ? "Watch" : "Optimal",
-      description: thoracicAngle > 36 ? `Upper thoracic strain under load (${thoracicAngle}° angle).` : "Thoracic extension within normal limits."
-    },
-    {
-      region: "Lumbar (Lower Back)",
-      currentAngle: lumbarAngle,
-      optimalRange: "15° - 25°",
-      status: lumbarAngle > 25 ? "Warning" : lumbarAngle > 22 ? "Watch" : "Optimal",
-      description: lumbarAngle > 25 ? `Flexion threshold exceeded (${lumbarAngle}° angle). L4/L5 shear risk.` : "Lumbar lordosis well controlled."
-    }
-  ];
+  const dynamicSpinalSegments: SpinalSegmentData[] =
+    Array.isArray(deepTelemetry?.spinal_segments) && deepTelemetry.spinal_segments.length > 0
+      ? deepTelemetry.spinal_segments
+      : [
+          {
+            region: "Cervical (Neck)",
+            currentAngle: cervicalAngle,
+            optimalRange: "0° - 15°",
+            status: cervicalAngle > 18 ? "Warning" : cervicalAngle > 15 ? "Watch" : "Optimal",
+            description: isCleanState
+              ? "Awaiting posture scan."
+              : cervicalAngle > 15
+                ? `Forward head displacement detected (${cervicalAngle}° tilt).`
+                : "Optimal cervical alignment."
+          },
+          {
+            region: "Thoracic (Upper Back)",
+            currentAngle: thoracicAngle,
+            optimalRange: "20° - 40°",
+            status: thoracicAngle > 42 ? "Warning" : thoracicAngle > 36 ? "Watch" : "Optimal",
+            description: isCleanState
+              ? "Awaiting posture scan."
+              : thoracicAngle > 36
+                ? `Upper thoracic strain under load (${thoracicAngle}° angle).`
+                : "Thoracic extension within normal limits."
+          },
+          {
+            region: "Lumbar (Lower Back)",
+            currentAngle: lumbarAngle,
+            optimalRange: "15° - 25°",
+            status: lumbarAngle > 25 ? "Warning" : lumbarAngle > 22 ? "Watch" : "Optimal",
+            description: isCleanState
+              ? "Awaiting posture scan."
+              : lumbarAngle > 25
+                ? `Flexion threshold exceeded (${lumbarAngle}° angle). L4/L5 shear risk.`
+                : "Lumbar lordosis well controlled."
+          }
+        ];
 
   // 4. Dynamic Valgus Velocity Alert
-  const dynamicValgusVel = isCleanState ? 18 : Math.round(25 + (activeZoneRisk * 1.6) + ((displayRisk.left_knee ?? 0) * 1.1));
-  const dynamicValgusAccel = isCleanState ? 120 : Math.round(180 + (activeZoneRisk * 8.5));
+  const dynamicValgusVel =
+    deepTelemetry?.valgus_velocity_deg_s !== undefined
+      ? Math.round(Number(deepTelemetry.valgus_velocity_deg_s))
+      : isCleanState
+        ? 0
+        : Math.round(activeLatestCapture?.valgusVelocity ?? (20 + (activeZoneRisk * 1.4) + ((displayRisk.left_knee ?? 0) * 0.9)));
+  const dynamicValgusAccel =
+    deepTelemetry?.angular_accel_deg_s2 !== undefined
+      ? Math.round(Number(deepTelemetry.angular_accel_deg_s2))
+      : isCleanState
+        ? 0
+        : Math.round(140 + (activeZoneRisk * 7.5));
 
   // 5. Dynamic Fatigue Form Decay Tracker
-  const dynamicFormReps: RepDecayData[] = isCleanState
-    ? [
-        { repNumber: 1, symmetryScore: 98, valgusAngle: 1.1, repTempoSec: 1.8 },
-        { repNumber: 2, symmetryScore: 97, valgusAngle: 1.2, repTempoSec: 1.8 },
-        { repNumber: 3, symmetryScore: 96, valgusAngle: 1.2, repTempoSec: 1.9 },
-        { repNumber: 4, symmetryScore: 95, valgusAngle: 1.3, repTempoSec: 1.9 },
-        { repNumber: 5, symmetryScore: 95, valgusAngle: 1.4, repTempoSec: 2.0 },
-        { repNumber: 6, symmetryScore: 94, valgusAngle: 1.5, repTempoSec: 2.0 },
-        { repNumber: 7, symmetryScore: 93, valgusAngle: 1.6, repTempoSec: 2.1 },
-        { repNumber: 8, symmetryScore: 92, valgusAngle: 1.7, repTempoSec: 2.1 },
-      ]
-    : Array.from({ length: 8 }, (_, idx) => {
-        const repNumber = idx + 1;
-        const decayFactor = activeZoneRisk > 0 ? (activeZoneRisk * 0.35) : 15;
-        const score = Math.max(50, Math.round(96 - (idx * (decayFactor / 4))));
-        const valgus = parseFloat((1.5 + (idx * 0.8 * (decayFactor / 15))).toFixed(1));
-        const tempo = parseFloat((1.8 + (idx * 0.2)).toFixed(1));
-        return { repNumber, symmetryScore: score, valgusAngle: valgus, repTempoSec: tempo };
-      });
+  const dynamicFormReps: RepDecayData[] =
+    Array.isArray(deepTelemetry?.form_decay_reps) && deepTelemetry.form_decay_reps.length > 0
+      ? deepTelemetry.form_decay_reps
+      : isCleanState
+        ? []
+        : Array.from({ length: 6 }, (_, idx) => {
+            const repNumber = idx + 1;
+            const decayFactor = activeZoneRisk > 0 ? (activeZoneRisk * 0.30) : 12;
+            const scoreVal = Math.max(50, Math.round(96 - (idx * (decayFactor / 4))));
+            const valgus = parseFloat((1.5 + (idx * 0.7 * (decayFactor / 15))).toFixed(1));
+            const tempo = parseFloat((1.8 + (idx * 0.18)).toFixed(1));
+            return { repNumber, symmetryScore: scoreVal, valgusAngle: valgus, repTempoSec: tempo };
+          });
 
   const topRisk = ALL_ZONES
     .map(id => ({ id, risk: liveRisk[id] ?? 0 }))
@@ -486,6 +539,12 @@ export default function TwinPage() {
         regionalInsights={regionalInsights}
         scanFilter={scanFilter}
         sessionMetrics={deepMetrics}
+        poseAngles={{
+          shoulderTiltDeg: Number(deepMetrics?.shoulder_tilt_deg ?? lastSessionObj?.shoulderTilt ?? 0),
+          hipTiltDeg: Number(deepMetrics?.hip_tilt_deg ?? lastSessionObj?.hipTilt ?? 0),
+          headForwardDeg: Number(deepMetrics?.head_forward_deg ?? lastSessionObj?.headForward ?? 0),
+          trunkLeanDeg: Number(deepMetrics?.trunk_lean_deg ?? 0),
+        }}
       />
       
       {/* ── Clinical Pain-Map Legend ── */}
@@ -819,7 +878,12 @@ export default function TwinPage() {
                         {zoneMeta.rootCause}
                       </p>
                       <div className="bg-amber-500/10 border border-amber-500/20 rounded-xl p-3 text-xs leading-relaxed break-words">
-                        <span className="text-amber-400 font-bold">Workout &amp; Motion Correlation:</span> Your recent jump in heavy squat volume (+15% load) has outpaced tendon adaptation.
+                        <span className="text-amber-400 font-bold">Workout &amp; Motion Correlation:</span>{" "}
+                        {deepMetrics?.task_type
+                          ? `Observed during ${String(deepMetrics.task_type).replace(/_/g, " ")} (${deepMetrics.movement_speed || "active scan"}) with ${zoneRisk}% localized joint strain.`
+                          : scanIngestSummary
+                            ? scanIngestSummary
+                            : `Localized strain index is ${zoneRisk}%. Complete a Live Vision capture to correlate workload and joint symmetry.`}
                       </div>
                     </div>
                   )}
@@ -855,7 +919,7 @@ export default function TwinPage() {
                         <History className="w-3.5 h-3.5 text-cyan-400" /> Historical Log & Trend
                       </span>
                       <span className="text-[9px] font-mono text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full font-bold">
-                        {historyData.length > 0 ? `${historyData.length} Logs` : "3 Recent Logs"}
+                        {historyData.length > 0 ? `${historyData.length} Logs` : "0 Logs"}
                       </span>
                     </div>
 

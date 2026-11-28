@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../core/widgets/app_shell.dart';
@@ -22,12 +23,20 @@ import '../features/strain/workout_strain_screen.dart';
 import '../features/vitals/vitals_screen.dart';
 import '../features/workouts/workout_logger_screen.dart';
 
+class _RouterRefreshNotifier extends ChangeNotifier {
+  void refresh() => notifyListeners();
+}
+
 final routerProvider = Provider<GoRouter>((ref) {
-  final auth = ref.watch(authProvider);
+  final refresher = _RouterRefreshNotifier();
+  ref.listen<AuthState>(authProvider, (_, _) => refresher.refresh());
+  ref.onDispose(refresher.dispose);
 
   return GoRouter(
     initialLocation: '/dashboard',
+    refreshListenable: refresher,
     redirect: (context, state) {
+      final auth = ref.read(authProvider);
       if (auth.loading) return null;
       final loc = state.matchedLocation;
       final isPublic = loc == '/login' || loc == '/register' || loc == '/demo' || loc == '/onboarding' || loc == '/settings';

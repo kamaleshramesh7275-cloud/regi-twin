@@ -108,6 +108,14 @@ class SyncManager extends StateNotifier<SyncStatus> {
             break;
           case 'vision':
             await _api.submitVisionSession(Map<String, dynamic>.from(m.payload['data'] as Map));
+            final histKey = 'sessions_history_$uid';
+            final existing = await _db.getCache<List<dynamic>>(histKey);
+            if (existing != null) {
+              final cleaned = existing.where((e) => e is Map && e['id']?.toString().startsWith('local_') != true).toList();
+              await _db.setCache(histKey, cleaned);
+            }
+            await _api.getDashboard(uid).catchError((_) => <String, dynamic>{});
+            await _api.getSessionHistory(uid).catchError((_) => <dynamic>[]);
             break;
           case 'weight':
             await _api.logWeight(uid, (m.payload['weight_kg'] as num).toDouble());

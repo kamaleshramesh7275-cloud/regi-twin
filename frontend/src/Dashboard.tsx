@@ -56,6 +56,8 @@ export default function Dashboard() {
   const [data, setData] = useState<any>(null);
   const [externalData, setExternalData] = useState<any[]>([]);
   const [injuryRisk, setInjuryRisk] = useState<any>(null);
+  const [userProfile, setUserProfile] = useState<any>(null);
+  const [deepInsights, setDeepInsights] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [timelineIndex, setTimelineIndex] = useState(100);
   const [simulationOverride, setSimulationOverride] = useState<{ reserve: number, recovery: number } | null>(null);
@@ -105,14 +107,18 @@ export default function Dashboard() {
 
       try {
         const uid = user.uid;
-        const [dashRes, extRes, riskRes] = await Promise.all([
+        const [dashRes, extRes, riskRes, profRes, deepRes] = await Promise.all([
           api.getDashboard(uid),
           api.getExternalApps(uid),
-          api.getInjuryRisk(uid).catch(() => null)
+          api.getInjuryRisk(uid).catch(() => null),
+          api.getUserProfile(uid).catch(() => null),
+          api.getDeepInsights(uid).catch(() => null),
         ]);
         setData(dashRes);
         setExternalData(extRes || []);
         setInjuryRisk(riskRes);
+        setUserProfile(profRes);
+        setDeepInsights(deepRes);
       } catch (e) {
         // Real zero baseline for new accounts
         setData({ 
@@ -141,7 +147,11 @@ export default function Dashboard() {
     loadData();
 
     window.addEventListener("twin_data_deleted", loadData);
-    return () => window.removeEventListener("twin_data_deleted", loadData);
+    window.addEventListener("twin_data_updated", loadData);
+    return () => {
+      window.removeEventListener("twin_data_deleted", loadData);
+      window.removeEventListener("twin_data_updated", loadData);
+    };
   }, [user, location]);
 
   if (loading || !data) {
@@ -195,7 +205,9 @@ export default function Dashboard() {
             <p className="text-muted-foreground text-xs sm:text-sm mt-0.5">Last updated just now</p>
           </div>
           <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-            <span className="badge badge-purple text-[10px]">General Human</span>
+            <span className="badge badge-purple text-[10px]">
+              {userProfile?.mode || (displayData.mobility > 0 ? "Active Twin Profile" : "Athlete Baseline")}
+            </span>
             <span className="badge badge-cyan text-[10px]">
               <span className="w-1.5 h-1.5 rounded-full bg-primary" />
               {displayData.mobility > 0 ? 'Live Twin Active' : 'Live Twin Baseline'}
@@ -635,19 +647,30 @@ export default function Dashboard() {
                   <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20">
                     <div className="text-xs font-bold text-blue-400 uppercase tracking-widest mb-1">Analysis: {selectedMetric}</div>
                     <p className="text-xs text-muted-foreground leading-relaxed">
-                      {selectedMetric === 'Stability'
-                        ? 'Your twin flags a persistent decline in stability across 3+ sessions. Primary driver is elevated postural sway detected on the Z-axis during Single-Leg Balance. Likely compounded by ankle strategy jitter.'
-                        : `Your ${selectedMetric} metric is within expected bounds. Your twin is continuing to build a baseline over the next few sessions.`}
+                      {deepInsights?.metrics?.task_type
+                        ? `Derived from ${String(deepInsights.metrics.task_type).replace(/_/g, " ")} telemetry: current ${selectedMetric} index is ${Number(displayData[selectedMetric.toLowerCase()] ?? 0).toFixed(1)}% with ${deepInsights.metrics.bilateral_symmetry || "measured"} bilateral symmetry.`
+                        : `Current ${selectedMetric} index is ${Number(displayData[selectedMetric.toLowerCase()] ?? 0).toFixed(1)}%. Complete a Live Vision scan to populate granular joint explainability.`}
                     </p>
                   </div>
 
                   <div>
                     <div className="text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Contributing Factors</div>
                     <div className="space-y-2">
-                      <MetricRow label="Postural Sway (Z)" value={14.2} delta={14.2} />
-                      <MetricRow label="Ankle Jitter" value={8.5} delta={8.5} />
-                      <MetricRow label="Simulated HR Cost" value={72} />
-                      <MetricRow label="Symmetry Index" value={94.1} delta={1.2} />
+                      {(() => {
+                        const dm = deepInsights?.metrics || {};
+                        const symVal = parseFloat(String(dm.bilateral_symmetry || displayData.quality || 0));
+                        const romVal = Number(dm.rom_deg ?? displayData.mobility ?? 0);
+                        const valgusDeg = Number(dm.knee_valgus_deg ?? 0);
+                        const shoulderTilt = Number(dm.shoulder_tilt_deg ?? 0);
+                        return (
+                          <>
+                            <MetricRow label="Symmetry Index" value={isNaN(symVal) ? 0 : symVal} unit="%" />
+                            <MetricRow label="Active ROM" value={romVal} unit="°" />
+                            <MetricRow label="Knee Valgus Drift" value={valgusDeg} unit="°" />
+                            <MetricRow label="Shoulder Tilt" value={shoulderTilt} unit="°" />
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -656,7 +679,9 @@ export default function Dashboard() {
                       <Brain className="w-4 h-4 text-emerald-600" />
                       <div className="text-xs font-bold text-emerald-400">Twin Suggestion</div>
                     </div>
-                    <p className="text-xs text-muted-foreground">Focus on ankle mobility drills in your next session. Consider adding a Single-Leg Balance test to build a stronger baseline.</p>
+                    <p className="text-xs text-muted-foreground">
+                      {injuryRisk?.recommendation || "Complete a controlled Live Vision movement scan to tailor targeted corrective drills."}
+                    </p>
                   </div>
                 </div>
               )}

@@ -30,13 +30,18 @@ class AppConfig {
   }
 }
 
+final initialApiBaseUrlProvider = Provider<String>((ref) => AppConfig.defaultApiBaseUrl);
+
 class ApiBaseUrlNotifier extends StateNotifier<String> {
-  ApiBaseUrlNotifier() : super(AppConfig.defaultApiBaseUrl) {
+  ApiBaseUrlNotifier([String? initialUrl]) : super(initialUrl ?? AppConfig.defaultApiBaseUrl) {
     _init();
   }
 
   Future<void> _init() async {
-    state = await AppConfig.loadApiBaseUrl();
+    final loaded = await AppConfig.loadApiBaseUrl();
+    if (mounted && loaded != state) {
+      state = loaded;
+    }
   }
 
   Future<void> setUrl(String url) async {
@@ -53,5 +58,5 @@ class ApiBaseUrlNotifier extends StateNotifier<String> {
 }
 
 final apiBaseUrlProvider = StateNotifierProvider<ApiBaseUrlNotifier, String>(
-  (ref) => ApiBaseUrlNotifier(),
+  (ref) => ApiBaseUrlNotifier(ref.watch(initialApiBaseUrlProvider)),
 );

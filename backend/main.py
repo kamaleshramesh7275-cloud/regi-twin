@@ -1418,9 +1418,19 @@ def ingest_vision_session(session: VisionSessionCreate, db: Session = Depends(ge
         db.commit()
     
     # Compute profile right after a session is added
-    compute_capability_profile(session.user_id, db)
-    
-    return {"message": "Vision session logged and profile updated", "session_id": new_session.session_id}
+    profile = compute_capability_profile(session.user_id, db)
+
+    return {
+        "message": "Vision session logged and profile updated",
+        "session_id": new_session.session_id,
+        "mobility": profile.mobility,
+        "stability": profile.stability,
+        "quality": profile.movement_quality,
+        "cardio": profile.cardiovascular_efficiency,
+        "recovery": profile.recovery,
+        "reserve": profile.capability_reserve,
+        "zone_risks": json.loads(profile.zone_risks) if profile.zone_risks else {},
+    }
 
 @app.get("/captures/{session_id}/replay")
 def get_session_replay(session_id: str, db: Session = Depends(get_db)):
@@ -2693,11 +2703,17 @@ def get_analytics_summary(user_id: str, db: Session = Depends(get_db), min_hours
         .order_by(models.VisionSession.timestamp.asc())\
         .limit(12).all()
 
+    def _pct(val):
+        if val is None:
+            return 0.0
+        f = float(val)
+        return round(f * 100.0 if f <= 1.0 else f, 1)
+
     rom_trend = [{
-        "date": vs.timestamp.strftime("%b %d"),
+        "date": vs.timestamp.strftime("%b %d %H:%M"),
         "rom": round(vs.rom or 0, 1),
-        "symmetry": round(vs.symmetry or 0, 1),
-        "stability": round(vs.stability or 0, 1),
+        "symmetry": _pct(vs.symmetry),
+        "stability": _pct(vs.stability),
         "task": vs.task_type or "general",
     } for vs in vision_sessions]
 
@@ -3399,11 +3415,12 @@ def get_dynamic_projections(user_id: str, db: Session = Depends(get_db)):
                         "left_knee", "right_knee", "left_shin", "right_shin",
                         "left_ankle", "right_ankle"]
         for z in all_zone_ids:
-            current = base_zones.get(z, 15)
+            raw_z = base_zones.get(z)
+            current = float(raw_z) if isinstance(raw_z, (int, float)) else 12.0
             if treat:
-                projected = max(5, current - factor * 2)
+                projected = max(5.0, current - factor * 2.0)
             else:
-                projected = min(100, current + factor * 3)
+                projected = min(100.0, current + factor * 3.0)
             result[z] = round(projected, 1)
         return result
 

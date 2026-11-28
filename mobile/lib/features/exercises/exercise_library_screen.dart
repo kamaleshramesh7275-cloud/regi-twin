@@ -71,6 +71,8 @@ class _ExerciseLibraryScreenState extends State<ExerciseLibraryScreen> {
           _loading = false;
         });
       }
+    }).catchError((_) {
+      if (mounted) setState(() => _loading = false);
     });
   }
 

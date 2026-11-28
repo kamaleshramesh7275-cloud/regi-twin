@@ -21,10 +21,24 @@ class _CommunityScreenState extends ConsumerState<CommunityScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
-    final res = await ref.read(apiClientProvider).getCommunityPosts().catchError((_) => <dynamic>[]);
-    if (mounted) setState(() { _posts = res; _loading = false; });
+  Future<void> _load({bool forceRefresh = false}) async {
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+    final cached = await api.readLocalCache<List<dynamic>>('community_posts_30');
+    if (mounted && cached != null) {
+      setState(() {
+        _posts = cached;
+        _loading = false;
+      });
+    } else if (_posts.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+    try {
+      final res = await api.getCommunityPosts().catchError((_) => cached ?? <dynamic>[]);
+      if (mounted) setState(() { _posts = res; _loading = false; });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
   }
 
   Future<void> _newPost() async {
@@ -102,84 +116,150 @@ class _CommunityScreenState extends ConsumerState<CommunityScreen> {
   }
 }
 
-class LeaderboardScreen extends ConsumerWidget {
+class LeaderboardScreen extends ConsumerStatefulWidget {
   const LeaderboardScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<LeaderboardScreen> createState() => _LeaderboardScreenState();
+}
+
+class _LeaderboardScreenState extends ConsumerState<LeaderboardScreen> {
+  List<dynamic> _items = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load({bool forceRefresh = false}) async {
+    final uid = ref.read(authProvider).user?.uid ?? 'test-user';
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+    final cached = await api.readLocalCache<List<dynamic>>('leaderboard_$uid');
+    if (mounted && cached != null) {
+      setState(() {
+        _items = cached;
+        _loading = false;
+      });
+    }
+    try {
+      final res = await api.getLeaderboard(userId: uid).catchError((_) => cached ?? <dynamic>[]);
+      if (mounted) setState(() { _items = res; _loading = false; });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final uid = ref.watch(authProvider).user?.uid ?? 'test-user';
-    return FutureBuilder<List<dynamic>>(
-      future: ref.read(apiClientProvider).getLeaderboard(userId: uid).catchError((_) => <dynamic>[]),
-      builder: (_, snap) {
-        final items = snap.data ?? [];
-        return ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            const Text('Peer Benchmarking', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900)),
-            const SizedBox(height: 12),
-            if (snap.connectionState == ConnectionState.waiting)
-              const Center(child: CircularProgressIndicator())
-            else
-              for (var i = 0; i < items.length; i++)
-                Builder(
-                  builder: (_) {
-                    final row = items[i] as Map;
-                    final isMe = row['is_current_user'] == true || row['user_id'] == uid;
-                    return Card(
-                      margin: const EdgeInsets.only(bottom: 8),
-                      color: isMe ? AppColors.cyan.withValues(alpha: 0.14) : null,
-                      child: ListTile(
-                        leading: Text('#${i + 1}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: AppColors.cyan)),
-                        title: Text(
-                          '${row['username'] ?? 'Athlete'}${isMe ? ' (You)' : ''}',
-                          style: TextStyle(fontWeight: isMe ? FontWeight.w900 : FontWeight.w600),
-                        ),
-                        trailing: Text('${row['score'] ?? 0}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+    return RefreshIndicator(
+      onRefresh: () => _load(forceRefresh: true),
+      child: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const Text('Peer Benchmarking', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900)),
+          const SizedBox(height: 12),
+          if (_loading)
+            const Center(child: CircularProgressIndicator())
+          else if (_items.isEmpty)
+            const Card(child: Padding(padding: EdgeInsets.all(20), child: Text('No benchmark entries available offline.')))
+          else
+            for (var i = 0; i < _items.length; i++)
+              Builder(
+                builder: (_) {
+                  final row = _items[i] as Map;
+                  final isMe = row['is_current_user'] == true || row['user_id'] == uid;
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    color: isMe ? AppColors.cyan.withValues(alpha: 0.14) : null,
+                    child: ListTile(
+                      leading: Text('#${i + 1}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: AppColors.cyan)),
+                      title: Text(
+                        '${row['username'] ?? 'Athlete'}${isMe ? ' (You)' : ''}',
+                        style: TextStyle(fontWeight: isMe ? FontWeight.w900 : FontWeight.w600),
                       ),
-                    );
-                  },
-                ),
-          ],
-        );
-      },
+                      trailing: Text('${row['score'] ?? 0}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+                    ),
+                  );
+                },
+              ),
+        ],
+      ),
     );
   }
 }
 
-class AchievementsScreen extends ConsumerWidget {
+class AchievementsScreen extends ConsumerStatefulWidget {
   const AchievementsScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final uid = ref.watch(authProvider).user?.uid ?? 'test-user';
-    return FutureBuilder<List<dynamic>>(
-      future: ref.read(apiClientProvider).getAchievements(uid).catchError((_) => <dynamic>[]),
-      builder: (_, snap) {
-        final items = snap.data ?? [];
-        return ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            const Text('Trophy Room', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900)),
-            const SizedBox(height: 12),
-            if (snap.connectionState == ConnectionState.waiting)
-              const Center(child: CircularProgressIndicator())
-            else
-              for (final a in items)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 10),
-                  child: ListTile(
-                    leading: Icon(
-                      Icons.emoji_events_rounded,
-                      color: (a as Map)['unlocked'] == true ? AppColors.amber : AppColors.textMuted,
-                    ),
-                    title: Text(a['title']?.toString() ?? '', style: const TextStyle(fontWeight: FontWeight.w800)),
-                    subtitle: Text(a['desc']?.toString() ?? ''),
-                    trailing: Text(a['unlocked'] == true ? 'Unlocked' : '${a['progress']}/${a['target']}'),
+  ConsumerState<AchievementsScreen> createState() => _AchievementsScreenState();
+}
+
+class _AchievementsScreenState extends ConsumerState<AchievementsScreen> {
+  List<dynamic> _items = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load({bool forceRefresh = false}) async {
+    final uid = ref.read(authProvider).user?.uid ?? 'test-user';
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+    final cached = await api.readLocalCache<List<dynamic>>('achievements_$uid');
+    if (mounted && cached != null) {
+      setState(() {
+        _items = cached;
+        _loading = false;
+      });
+    }
+    try {
+      final res = await api.getAchievements(uid).catchError((_) => cached ?? <dynamic>[]);
+      if (mounted) setState(() { _items = res; _loading = false; });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<String?>(authProvider.select((s) => s.user?.uid), (prev, next) {
+      if (next != null && prev != next) _load();
+    });
+    return RefreshIndicator(
+      onRefresh: () => _load(forceRefresh: true),
+      child: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const Text('Trophy Room', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900)),
+          const SizedBox(height: 12),
+          if (_loading)
+            const Center(child: CircularProgressIndicator())
+          else if (_items.isEmpty)
+            const Card(child: Padding(padding: EdgeInsets.all(20), child: Text('Complete a scan or connect to the backend to load trophies.')))
+          else
+            for (final a in _items)
+              Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: ListTile(
+                  leading: Icon(
+                    Icons.emoji_events_rounded,
+                    color: (a as Map)['unlocked'] == true ? AppColors.amber : AppColors.textMuted,
                   ),
+                  title: Text(a['title']?.toString() ?? '', style: const TextStyle(fontWeight: FontWeight.w800)),
+                  subtitle: Text(a['desc']?.toString() ?? ''),
+                  trailing: Text(a['unlocked'] == true ? 'Unlocked' : '${a['progress']}/${a['target']}'),
                 ),
-          ],
-        );
-      },
+              ),
+        ],
+      ),
     );
   }
 }

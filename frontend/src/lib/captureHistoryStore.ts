@@ -59,8 +59,13 @@ export const captureHistoryStore = {
     }
   },
 
-  getLatest(): CaptureInsightRecord | null {
-    const history = this.getHistory();
-    return history.length ? history[0] : null;
+  getLatest(userId?: string): CaptureInsightRecord | null {
+    const history = this.getHistory(userId);
+    if (history.length > 0) return history[0];
+    if (userId) {
+      const globalHistory = this.getHistory();
+      return globalHistory.length ? globalHistory[0] : null;
+    }
+    return null;
   }
 };

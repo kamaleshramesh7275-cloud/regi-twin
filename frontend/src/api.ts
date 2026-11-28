@@ -250,10 +250,29 @@ export const api = {
 
   /** Run what-if counterfactual simulation with backend engine */
   async simulateWhatIf(userId: string, payload: any) {
-    const res = await fetchWithTimeout(`${API_BASE}/analytics/simulate/${userId}`, {
+    const activeProtocols: string[] = [];
+    if (payload.rehab_protocols?.eccentric_loading) activeProtocols.push("eccentric");
+    if (payload.rehab_protocols?.manual_therapy) activeProtocols.push("manual");
+    if (payload.rehab_protocols?.emg_biofeedback) activeProtocols.push("emg");
+    if (payload.rehab_protocols?.deload_taper) activeProtocols.push("deload");
+
+    const reqBody = {
+      user_id: userId,
+      activity_type: payload.activity || payload.activity_type || "Squats & Lifts",
+      duration_mins: Number(payload.duration_minutes ?? payload.duration_mins ?? 45),
+      intensity: String(payload.intensity || "High"),
+      weekly_sessions: Number(payload.weekly_sessions ?? 4),
+      sleep_hours: Number(payload.sleep_hours ?? 7.0),
+      protein_g: Number(payload.protein_g ?? 110),
+      hydration_l: Number(payload.hydration_l ?? 2.5),
+      treatment_protocols: Array.isArray(payload.treatment_protocols) ? payload.treatment_protocols : activeProtocols,
+      target_limb: payload.target_limb || "full_body",
+    };
+
+    const res = await fetchWithTimeout(`${API_BASE}/analytics/simulate?user_id=${encodeURIComponent(userId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(reqBody)
     });
     if (!res.ok) throw new Error("Failed to run what-if simulation");
     return res.json();

@@ -23,11 +23,25 @@ class _MentalReadinessScreenState extends ConsumerState<MentalReadinessScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
-    final res = await ref.read(apiClientProvider).getReadinessSurvey(uid).catchError((_) => <String, dynamic>{});
-    if (mounted) setState(() { _data = res; _loading = false; });
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+    final cached = await api.readLocalCache<Map<String, dynamic>>('readiness_$uid');
+    if (mounted && cached != null) {
+      setState(() {
+        _data = cached;
+        _loading = false;
+      });
+    } else if (_data.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+    try {
+      final res = await api.getReadinessSurvey(uid).catchError((_) => cached ?? <String, dynamic>{});
+      if (mounted) setState(() { _data = res; _loading = false; });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
   }
 
   Future<void> _openSurvey() async {

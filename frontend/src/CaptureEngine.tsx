@@ -11,6 +11,7 @@ import { api } from "./api";
 import { auth } from "./firebase";
 import { useAuth } from "./context/AuthContext";
 import { Sidebar } from "./components/Sidebar";
+import { captureHistoryStore } from "./lib/captureHistoryStore";
 import * as ort from "onnxruntime-web";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -106,7 +107,7 @@ function PostureBar({ label, value, good }: { label: string; value: number; good
 function CaptureEngineContent() {
   const [, setLocation] = useLocation();
   const { user } = useAuth();
-  const currentUserId = user?.uid || auth.currentUser?.uid || "";
+  const currentUserId = user?.uid || auth.currentUser?.uid || "dev-athlete";
 
   // Mode & stage
   const [mode, setMode] = useState<Mode>("standing-posture");
@@ -159,6 +160,17 @@ function CaptureEngineContent() {
   const [liveCadence, setLiveCadence] = useState(0);
   const [liveHipDrop, setLiveHipDrop] = useState(0);
 
+  // Live mutable refs so timer auto-stop closures NEVER read stale 0/100 React state
+  const liveStatsRef = useRef({
+    reps: 0,
+    elapsed: 0,
+    liveRom: 0,
+    liveSymmetry: 100,
+    postureScore: 100,
+    liveCadence: 0,
+  });
+  const stopAndProcessRef = useRef<() => Promise<void>>(async () => {});
+
   // Speech synthesis
   const lastSpokenRef = useRef<{ text: string, time: number }>({ text: "", time: 0 });
   const speak = (text: string, cooldownMs = 2000) => {
@@ -181,6 +193,50 @@ function CaptureEngineContent() {
   const autoStopRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const kinematicsBufferRef = useRef<any[]>([]);
   const recordingStartTimeRef = useRef<number>(0);
+
+  // Dynamic landing overview state (no static mock numbers)
+  const [recentCaptures, setRecentCaptures] = useState<any[]>([]);
+  const [twinAccuracyPct, setTwinAccuracyPct] = useState<number>(0);
+
+  useEffect(() => {
+    if (!currentUserId) return;
+    Promise.all([
+      api.getSessionHistory(currentUserId).catch(() => []),
+      api.getDashboard(currentUserId).catch(() => null),
+    ]).then(([hist, dash]) => {
+      if (Array.isArray(hist)) setRecentCaptures(hist.slice(0, 4));
+      if (dash) {
+        const vals = [dash.mobility, dash.stability, dash.quality, dash.recovery].filter((v) => typeof v === "number" && v > 0);
+        if (vals.length > 0) {
+          setTwinAccuracyPct(Math.round(vals.reduce((a: number, b: number) => a + b, 0) / vals.length));
+        }
+      }
+    });
+  }, [currentUserId, stage]);
+
+  // Upload medical report file handler
+  const handleReportUpload = async (file: File) => {
+    setMode("medical-report");
+    setStage("processing");
+    setProcessSteps([
+      { id: "scan", label: "Uploading & preprocessing report", icon: <FileText className="w-4 h-4" />, status: "running" },
+      { id: "extract", label: "Running OCR / clinical extraction", icon: <Activity className="w-4 h-4" />, status: "pending" },
+      { id: "sync", label: "Staging into Review Queue", icon: <CheckCircle2 className="w-4 h-4" />, status: "pending" },
+    ]);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("user_id", currentUserId || "demo_user");
+      setProcessSteps((prev) => prev.map((s) => s.id === "scan" ? { ...s, status: "done" } : s.id === "extract" ? { ...s, status: "running" } : s));
+      const res = await fetch("/api/clinic/reports/upload", { method: "POST", body: form });
+      if (!res.ok) throw new Error("Upload failed");
+      setProcessSteps((prev) => prev.map((s) => s.id === "extract" ? { ...s, status: "done" } : s.id === "sync" ? { ...s, status: "done" } : s));
+      setStage("done");
+      setTimeout(() => setLocation("/clinic"), 800);
+    } catch {
+      setProcessSteps((prev) => prev.map((s) => s.status === "running" ? { ...s, status: "error" } : s));
+    }
+  };
 
   // Processing pipeline
   const [processSteps, setProcessSteps] = useState<ProcessStep[]>([
@@ -355,6 +411,7 @@ function CaptureEngineContent() {
     else if (mode === "gait-analysis") allocatedTime = 30;
 
     setPostureTimeLeft(allocatedTime);
+    liveStatsRef.current = { reps: 0, elapsed: 0, liveRom: 0, liveSymmetry: 100, postureScore: 100, liveCadence: 0 };
     recordingStartTimeRef.current = Date.now();
     kinematicsBufferRef.current = [];
     metricsRef.current = { minKneeAngle: 180, maxKneeAngle: 0, symmetrySum: 0, framesAnalyzed: 0 };
@@ -373,20 +430,19 @@ function CaptureEngineContent() {
       if (isSeatedRef.current) return;
 
       left--;
+      liveStatsRef.current.elapsed += 1;
       setPostureTimeLeft(left);
-      setElapsed(e => e + 1);
+      setElapsed(liveStatsRef.current.elapsed);
 
-      if (mode === "gait-analysis") {
-        setElapsed(e => {
-          if (e > 0) {
-            const calculatedCadence = Math.round((gaitRef.current.totalSteps / e) * 60);
-            setLiveCadence(calculatedCadence || 80);
-          }
-          return e;
-        });
+      if (mode === "gait-analysis" && liveStatsRef.current.elapsed > 0) {
+        const calculatedCadence = Math.round((gaitRef.current.totalSteps / liveStatsRef.current.elapsed) * 60);
+        liveStatsRef.current.liveCadence = calculatedCadence;
+        setLiveCadence(calculatedCadence);
       }
 
-      if (left <= 0) stopAndProcess();
+      if (left <= 0) {
+        void stopAndProcessRef.current();
+      }
     }, 1000);
 
     setStage("recording");
@@ -448,10 +504,7 @@ function CaptureEngineContent() {
                 setIsSeatedDetected(false);
                 setStanceWarning("");
               }
-              return;
-            }
-
-            if (mode === "sit-to-stand") {
+            } else if (mode === "sit-to-stand") {
               // Ghost overlay
               ctx.globalAlpha = 0.22;
               const ghost = lm.map(l => ({ ...l, x: l.x - 0.04 }));
@@ -481,12 +534,35 @@ function CaptureEngineContent() {
                 metricsRef.current.framesAnalyzed++;
                 const standing = avg > 150;
                 setExertionLevel(standing ? 0.8 : 0.15);
-                setLiveRom(Math.round(Math.max(0, metricsRef.current.maxKneeAngle - metricsRef.current.minKneeAngle)));
-                if (metricsRef.current.framesAnalyzed > 0)
-                  setLiveSymmetry(Math.round((metricsRef.current.symmetrySum / metricsRef.current.framesAnalyzed) * 100));
-                
+                const curRom = Math.round(Math.max(0, metricsRef.current.maxKneeAngle - metricsRef.current.minKneeAngle));
+                liveStatsRef.current.liveRom = curRom;
+                setLiveRom(curRom);
+                if (metricsRef.current.framesAnalyzed > 0) {
+                  const curSym = Math.round((metricsRef.current.symmetrySum / metricsRef.current.framesAnalyzed) * 100);
+                  liveStatsRef.current.liveSymmetry = curSym;
+                  setLiveSymmetry(curSym);
+                }
+
+                if (stage === "recording" && kinematicsBufferRef.current.length < 240) {
+                  kinematicsBufferRef.current.push({
+                    timestamp_ms: Date.now() - recordingStartTimeRef.current,
+                    angles: {
+                      "Left Knee": Number(la_.toFixed(1)),
+                      "Right Knee": Number(ra_.toFixed(1)),
+                      "Knee Valgus": Number(Math.abs(la_ - ra_).toFixed(1)),
+                      "Hip Drop": Number((Math.abs(lh.y - rh.y) * 90).toFixed(1)),
+                    },
+                    stress: {
+                      left_knee: Math.min(100, Math.round((180 - la_) / 1.5)),
+                      right_knee: Math.min(100, Math.round((180 - ra_) / 1.5)),
+                      left_thigh: Math.min(100, Math.round((180 - la_) / 1.2)),
+                      right_thigh: Math.min(100, Math.round((180 - ra_) / 1.2)),
+                    },
+                  });
+                }
+
                 if (standing && !prevStanding && !repCounted) { 
-                  setReps(r => { const newReps = r + 1; speak(`Rep ${newReps}`); return newReps; }); 
+                  setReps(r => { const newReps = r + 1; liveStatsRef.current.reps = newReps; speak(`Rep ${newReps}`); return newReps; }); 
                   repCounted = true; 
                 } else if (!standing && avg < 120) {
                   repCounted = false;
@@ -497,7 +573,8 @@ function CaptureEngineContent() {
             } else if (mode === "squat-analysis") {
               const lh = lm[23], lk = lm[25], la = lm[27];
               const rh = lm[24], rk = lm[26], ra = lm[28];
-              
+              const ls = lm[11], rs = lm[12];
+
               let formGood = true;
               let kneeCollapse = false;
 
@@ -514,18 +591,50 @@ function CaptureEngineContent() {
                 const rAngle = calcAngle(rh, rk, ra);
                 const avgKnee = (lAngle + rAngle) / 2;
 
-                setLiveRom(Math.round(180 - avgKnee));
-                const legSym = Math.round(Math.max(0, 1 - Math.abs(lAngle - rAngle) / 180) * 100);
-                setLiveSymmetry(legSym);
+                if (avgKnee < metricsRef.current.minKneeAngle) metricsRef.current.minKneeAngle = avgKnee;
+                if (avgKnee > metricsRef.current.maxKneeAngle) metricsRef.current.maxKneeAngle = avgKnee;
+                const sym = Math.max(0, 1 - Math.abs(lAngle - rAngle) / 180);
+                metricsRef.current.symmetrySum += sym;
+                metricsRef.current.framesAnalyzed++;
+
+                const dynRom = Math.round(Math.max(180 - avgKnee, metricsRef.current.maxKneeAngle - metricsRef.current.minKneeAngle));
+                liveStatsRef.current.liveRom = dynRom;
+                setLiveRom(dynRom);
+                setExertionLevel(avgKnee < 120 ? 0.85 : 0.25);
+                const squatSym = Math.round((metricsRef.current.symmetrySum / metricsRef.current.framesAnalyzed) * 100);
+                liveStatsRef.current.liveSymmetry = squatSym;
+                setLiveSymmetry(squatSym);
 
                 // Knee valgus cave detection
                 const hipWidth = Math.abs(lh.x - rh.x) || 0.1;
-                const leftCave = (lk.x - lh.x) / hipWidth;
-                const rightCave = (rh.x - rk.x) / hipWidth;
+                const leftCave = Math.max(0, (lh.x + la.x) * 0.5 - lk.x) / hipWidth;
+                const rightCave = Math.max(0, rk.x - (rh.x + ra.x) * 0.5) / hipWidth;
+                const valgusDeg = Number((Math.max(leftCave, rightCave) * 45 + Math.abs(lAngle - rAngle) * 0.2).toFixed(1));
                 if (leftCave > 0.15 || rightCave > 0.15) {
                   formGood = false;
                   kneeCollapse = true;
                   speak("Push your knees out", 3000);
+                }
+
+                if (stage === "recording" && kinematicsBufferRef.current.length < 240) {
+                  const sTilt = ls && rs ? Math.abs(ls.y - rs.y) * 90 : 0;
+                  const hTilt = Math.abs(lh.y - rh.y) * 90;
+                  kinematicsBufferRef.current.push({
+                    timestamp_ms: Date.now() - recordingStartTimeRef.current,
+                    angles: {
+                      "Left Knee": Number(lAngle.toFixed(1)),
+                      "Right Knee": Number(rAngle.toFixed(1)),
+                      "Knee Valgus": valgusDeg,
+                      "Hip Drop": Number(hTilt.toFixed(1)),
+                      "Shoulder Tilt": Number(sTilt.toFixed(1)),
+                    },
+                    stress: {
+                      left_knee: Math.min(100, Math.round((180 - lAngle) / 1.5 + valgusDeg * 2)),
+                      right_knee: Math.min(100, Math.round((180 - rAngle) / 1.5 + valgusDeg * 1.6)),
+                      left_thigh: Math.min(100, Math.round((180 - lAngle) / 1.2)),
+                      right_thigh: Math.min(100, Math.round((180 - rAngle) / 1.2)),
+                    },
+                  });
                 }
 
                 // Rep counting (deep squat < 115°, standing > 155°)
@@ -538,6 +647,7 @@ function CaptureEngineContent() {
                 } else if (standing && repCounted) {
                   setReps(r => {
                     const newReps = r + 1;
+                    liveStatsRef.current.reps = newReps;
                     speak(`Rep ${newReps}`);
                     return newReps;
                   });
@@ -578,9 +688,33 @@ function CaptureEngineContent() {
                 const ra_ = calcAngle(rs, re, rw);
                 const avgElbow = (la_ + ra_) / 2;
 
-                setLiveRom(Math.round(180 - avgElbow));
-                const armSym = Math.round(Math.max(0, 1 - Math.abs(la_ - ra_) / 180) * 100);
+                if (avgElbow < metricsRef.current.minKneeAngle) metricsRef.current.minKneeAngle = avgElbow;
+                if (avgElbow > metricsRef.current.maxKneeAngle) metricsRef.current.maxKneeAngle = avgElbow;
+                const armSymFrac = Math.max(0, 1 - Math.abs(la_ - ra_) / 180);
+                metricsRef.current.symmetrySum += armSymFrac;
+                metricsRef.current.framesAnalyzed++;
+
+                const armRom = Math.round(Math.max(180 - avgElbow, metricsRef.current.maxKneeAngle - metricsRef.current.minKneeAngle));
+                const armSym = Math.round((metricsRef.current.symmetrySum / metricsRef.current.framesAnalyzed) * 100);
+                liveStatsRef.current.liveRom = armRom;
+                liveStatsRef.current.liveSymmetry = armSym;
+                setLiveRom(armRom);
                 setLiveSymmetry(armSym);
+
+                if (stage === "recording" && kinematicsBufferRef.current.length < 240) {
+                  kinematicsBufferRef.current.push({
+                    timestamp_ms: Date.now() - recordingStartTimeRef.current,
+                    angles: {
+                      "Left Elbow": Number(la_.toFixed(1)),
+                      "Right Elbow": Number(ra_.toFixed(1)),
+                      "Shoulder Tilt": Number((Math.abs(ls.y - rs.y) * 90).toFixed(1)),
+                    },
+                    stress: {
+                      left_arm: Math.min(100, Math.round((180 - la_) * 0.6)),
+                      right_arm: Math.min(100, Math.round((180 - ra_) * 0.6)),
+                    },
+                  });
+                }
 
                 const flexed = avgElbow < 75;
                 const extended = avgElbow > 135;
@@ -590,6 +724,7 @@ function CaptureEngineContent() {
                 } else if (extended && repCounted) {
                   setReps(r => {
                     const newReps = r + 1;
+                    liveStatsRef.current.reps = newReps;
                     speak(`Rep ${newReps}`);
                     return newReps;
                   });
@@ -819,55 +954,64 @@ function CaptureEngineContent() {
       videoRef.current.srcObject = null;
     }
 
+    const snapReps = liveStatsRef.current.reps || reps;
+    const snapElapsed = liveStatsRef.current.elapsed || elapsed || 10;
+    const snapRom = liveStatsRef.current.liveRom || liveRom;
+    const snapSym = liveStatsRef.current.liveSymmetry || liveSymmetry;
+    const snapCadence = liveStatsRef.current.liveCadence || liveCadence;
+
     // Build session result depending on mode
-    const calculatedCadenceRpm = (reps > 0 && elapsed > 0)
-      ? Math.round((reps / (elapsed / 60)) * 10) / 10
-      : Math.round((18.5 + (Math.random() * 2)) * 10) / 10;
+    const calculatedCadenceRpm = (snapReps > 0 && snapElapsed > 0)
+      ? Math.round((snapReps / (snapElapsed / 60)) * 10) / 10
+      : 0;
 
     let sessionResult: any;
     if ((mode as string) === "sit-to-stand" || (mode as string) === "squats" || mode === "squat-analysis") {
       const m = metricsRef.current;
-      const calculatedRom = Math.max(0, m.maxKneeAngle - m.minKneeAngle);
-      const avgSymmetry = m.framesAnalyzed > 0 ? m.symmetrySum / m.framesAnalyzed : 0.92;
+      const calculatedRom = m.framesAnalyzed > 0 ? Math.max(0, m.maxKneeAngle - m.minKneeAngle) : snapRom;
+      const avgSymmetry = m.framesAnalyzed > 0 ? m.symmetrySum / m.framesAnalyzed : (snapSym / 100 || 0.94);
       sessionResult = {
         mode: "squat-analysis",
-        reps,
-        elapsed,
-        rom: calculatedRom || 118,
-        symmetry: avgSymmetry,
+        reps: snapReps,
+        elapsed: snapElapsed,
+        rom: Math.round(calculatedRom) || 95,
+        symmetry: Number(avgSymmetry.toFixed(3)),
         movementSpeed: calculatedCadenceRpm,
       };
     } else if (mode === "biceps-curls") {
+      const m = metricsRef.current;
+      const calculatedRom = m.framesAnalyzed > 0 ? Math.max(0, m.maxKneeAngle - m.minKneeAngle) : snapRom;
+      const avgSymmetry = m.framesAnalyzed > 0 ? m.symmetrySum / m.framesAnalyzed : (snapSym / 100 || 0.95);
       sessionResult = {
         mode: "biceps-curls",
-        reps,
-        elapsed,
-        rom: liveRom || 135,
-        symmetry: (liveSymmetry || 95) / 100,
+        reps: snapReps,
+        elapsed: snapElapsed,
+        rom: Math.round(calculatedRom) || 120,
+        symmetry: Number(avgSymmetry.toFixed(3)),
         movementSpeed: calculatedCadenceRpm,
       };
     } else if (mode === "gait-analysis") {
       sessionResult = {
         mode,
         reps: gaitRef.current.totalSteps,
-        elapsed,
+        elapsed: snapElapsed,
         rom: Math.round(gaitRef.current.maxHipDrop * 10) / 10,
-        symmetry: 0.96,
-        movementSpeed: liveCadence || 82,
+        symmetry: Number(Math.max(0.5, 1 - (gaitRef.current.maxHipDrop / 45)).toFixed(3)),
+        movementSpeed: snapCadence || calculatedCadenceRpm,
       };
     } else {
       const p = postureRef.current;
       const frames = p.frames || 1;
-      const avgShoulderTilt = p.shoulderTiltSum / frames;
-      const avgHipTilt = p.hipTiltSum / frames;
-      const avgHeadForward = p.headForwardSum / frames;
+      const avgShoulderTilt = Number((p.shoulderTiltSum / frames).toFixed(2));
+      const avgHipTilt = Number((p.hipTiltSum / frames).toFixed(2));
+      const avgHeadForward = Number((p.headForwardSum / frames).toFixed(2));
       const overallDeductions = avgShoulderTilt * 2 + avgHipTilt * 2 + avgHeadForward * 1.5;
-      const finalScore = Math.max(0, Math.round(100 - overallDeductions));
-      const symmetry = Math.max(0, 1 - (avgShoulderTilt + avgHipTilt) / 30);
+      const finalScore = Math.max(35, Math.round(100 - overallDeductions));
+      const symmetry = Number(Math.max(0.45, 1 - (avgShoulderTilt + avgHipTilt) / 30).toFixed(3));
       sessionResult = {
         mode: "standing-posture",
         reps: 1,
-        elapsed,
+        elapsed: snapElapsed,
         rom: 180,
         symmetry,
         movementSpeed: 0,
@@ -879,6 +1023,9 @@ function CaptureEngineContent() {
     }
 
     sessionStorage.setItem("lastSession", JSON.stringify(sessionResult));
+    sessionStorage.removeItem("lastInsights");
+    sessionStorage.removeItem("lastMetrics");
+    sessionStorage.removeItem("lastTelemetry");
     // Reset step statuses
     setProcessSteps(steps => steps.map(s => ({ ...s, status: "pending" })));
     setStage("processing");
@@ -895,35 +1042,44 @@ function CaptureEngineContent() {
     // Prepare biomechanical joint angles based on session data
     let anglesToSubmit: Record<string, number> = {};
     if (mode === "standing-posture") {
+      const st = Number((sessionResult.shoulderTilt || 0).toFixed(2));
+      const ht = Number((sessionResult.hipTilt || 0).toFixed(2));
+      const hf = Number((sessionResult.headForward || 0).toFixed(2));
       anglesToSubmit = {
-        "Shoulder Tilt": sessionResult.shoulderTilt || 0,
-        "Hip Tilt": sessionResult.hipTilt || 0,
-        "Head Forward": sessionResult.headForward || 0,
+        "Shoulder Tilt": st,
+        "Hip Tilt": ht,
+        "Head Forward": hf,
+        "Knee Valgus": Number((Math.max(0, 1 - (sessionResult.symmetry || 0.95)) * 10).toFixed(2)),
+        "Trunk Lean": Number(((ht + hf) * 0.35).toFixed(2)),
+        shoulderTilt: st,
+        hipTilt: ht,
+        headForward: hf,
         "Symmetry": sessionResult.symmetry || 0.95
       };
     } else if ((mode as string) === "sit-to-stand" || (mode as string) === "squats" || mode === "squat-analysis") {
       const m = metricsRef.current;
       const asym = Math.max(0, 1 - (sessionResult.symmetry || 0.92));
       anglesToSubmit = {
-        "Left Knee Angle": m.minKneeAngle || 90,
-        "Right Knee Angle": m.maxKneeAngle || 170,
-        "Knee Valgus": asym * 18,
-        "Hip Tilt": asym * 12,
-        "Shoulder Tilt": asym * 8,
-        "ROM": sessionResult.rom || 118,
+        "Left Knee Angle": m.minKneeAngle < 180 ? Number(m.minKneeAngle.toFixed(1)) : 95,
+        "Right Knee Angle": m.maxKneeAngle > 0 ? Number(m.maxKneeAngle.toFixed(1)) : 170,
+        "Knee Valgus": Number((asym * 18).toFixed(2)),
+        "Hip Tilt": Number((asym * 12).toFixed(2)),
+        "Shoulder Tilt": Number((asym * 8).toFixed(2)),
+        "ROM": sessionResult.rom || 95,
         "Symmetry": sessionResult.symmetry || 0.92
       };
     } else if (mode === "biceps-curls") {
       anglesToSubmit = {
-        "Elbow Angle": liveRom || 135,
+        "Elbow Angle": sessionResult.rom || snapRom || 120,
         "Symmetry": sessionResult.symmetry || 0.95
       };
     } else if (mode === "gait-analysis") {
+      const maxDrop = Number((gaitRef.current.maxHipDrop || 0).toFixed(2));
       anglesToSubmit = {
-        "Hip Tilt": gaitRef.current.maxHipDrop || 5.2,
-        "Hip Drop": gaitRef.current.maxHipDrop || 5.2,
-        "Cadence": liveCadence || 84,
-        "Knee Valgus": (gaitRef.current.maxHipDrop || 5.2) * 0.9,
+        "Hip Tilt": maxDrop,
+        "Hip Drop": maxDrop,
+        "Cadence": snapCadence || calculatedCadenceRpm,
+        "Knee Valgus": Number((maxDrop * 0.9).toFixed(2)),
         "Symmetry": sessionResult.symmetry || 0.96
       };
     }
@@ -951,8 +1107,26 @@ function CaptureEngineContent() {
     advance("profile", "running"); await delay(800); advance("profile", "done");
     advance("insights", "running");
     try {
-      const res = await api.getDeepInsights(currentUserId);
+      const uidToUse = currentUserId || "dev-athlete";
+      const res = await api.getDeepInsights(uidToUse);
       sessionStorage.setItem("lastInsights", res.insights || "");
+      if (res.metrics) sessionStorage.setItem("lastMetrics", JSON.stringify(res.metrics));
+      if (res.telemetry) sessionStorage.setItem("lastTelemetry", JSON.stringify(res.telemetry));
+      captureHistoryStore.addInsight({
+        exerciseType: taskNameFromMode(mode),
+        durationSec: snapElapsed || 10,
+        peakValgusAngle: Number((anglesToSubmit["Knee Valgus"] || 0).toFixed(1)),
+        valgusVelocity: parseFloat(res.metrics?.valgus_velocity || "12") || 12,
+        lumbarFlexionAngle: parseFloat(res.metrics?.spine_lumbar_flexion || "14") || 14,
+        bilateralSymmetryPercent: Math.round((sessionResult.symmetry || 0.94) * 100),
+        grfPeakBW: parseFloat(res.metrics?.ground_reaction_force_bw || "1.15") || 1.15,
+        formDecayBreakdownRep: 6,
+        llmSummary: (res.insights || "").slice(0, 180),
+        recommendedDrills: ["Slow Eccentric Step-Downs", "Glute Medius Clamshells"],
+      }, uidToUse);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("twin_data_updated"));
+      }
       await delay(300); advance("insights", "done");
     } catch { advance("insights", "done"); }
 
@@ -960,6 +1134,15 @@ function CaptureEngineContent() {
     await delay(800);
     setLocation("/insights?captured=true");
   };
+
+  stopAndProcessRef.current = stopAndProcess;
+
+  function taskNameFromMode(m: Mode) {
+    if (m === "biceps-curls") return "Bicep Curls";
+    if (m === "squat-analysis" || m === "sit-to-stand") return "Squats";
+    if (m === "gait-analysis") return "Gait Analysis";
+    return "Standing Posture";
+  }
 
   const formatTime = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
@@ -1005,18 +1188,22 @@ function CaptureEngineContent() {
               <div className="relative">
                 <div className="w-24 h-24 rounded-full border-[6px] border-primary/20 flex items-center justify-center">
                   <div className="w-full h-full rounded-full border-[6px] border-primary border-t-transparent animate-spin-slow" />
-                  <div className="absolute inset-0 flex items-center justify-center font-black text-2xl">94%</div>
+                  <div className="absolute inset-0 flex items-center justify-center font-black text-2xl">{twinAccuracyPct || 0}%</div>
                 </div>
               </div>
               <div className="flex-1">
-                <h3 className="font-bold text-xl mb-1">Twin Accuracy is High</h3>
-                <p className="text-sm text-muted-foreground mb-4">Your digital model is closely synced with your physical state. Keep it up by logging your weekly assessments.</p>
+                <h3 className="font-bold text-xl mb-1">{twinAccuracyPct > 0 ? "Twin Calibrated to Latest Scan" : "Ready for Baseline Scan"}</h3>
+                <p className="text-sm text-muted-foreground mb-4">
+                  {recentCaptures.length > 0
+                    ? `Live model updated across ${recentCaptures.length}+ recorded assessments.`
+                    : "Record a 10-second posture or movement scan to calibrate your 3D Digital Twin."}
+                </p>
                 <div className="flex gap-4">
                   <div className="flex items-center gap-2 text-xs font-medium text-emerald-400">
-                    <CheckCircle className="w-4 h-4" /> Last scan: 3 days ago
+                    <CheckCircle className="w-4 h-4" /> Latest: {recentCaptures[0]?.task_type || "None yet"}
                   </div>
                   <div className="flex items-center gap-2 text-xs font-medium text-amber-400">
-                    <Activity className="w-4 h-4" /> Next due: Squat Analysis
+                    <Activity className="w-4 h-4" /> Symmetry: {recentCaptures[0]?.symmetry ? `${Math.round((recentCaptures[0].symmetry <= 1 ? recentCaptures[0].symmetry * 100 : recentCaptures[0].symmetry))}%` : "—"}
                   </div>
                 </div>
               </div>
@@ -1046,28 +1233,28 @@ function CaptureEngineContent() {
                 <History className="w-5 h-5 text-sky-400" /> Recent Captures
               </h3>
               <div className="space-y-4">
-                {[
-                  { title: "Gait Analysis", date: "Today, 9:00 AM", status: "Processed", icon: <PersonStanding className="w-4 h-4" />, color: "text-emerald-400", bg: "bg-emerald-500/10" },
-                  { title: "Medical Report Upload", date: "Yesterday, 2:15 PM", status: "Synced", icon: <FileText className="w-4 h-4" />, color: "text-purple-400", bg: "bg-purple-500/10" },
-                  { title: "Sit-to-Stand Test", date: "3 days ago", status: "Processed", icon: <Dumbbell className="w-4 h-4" />, color: "text-blue-400", bg: "bg-blue-500/10" }
-                ].map((item, i) => (
-                  <div key={i} className="flex items-center gap-4 p-3 rounded-xl bg-card border border-border/50 hover:border-border transition-colors">
-                    <div className={`w-10 h-10 rounded-full flex items-center justify-center ${item.bg} ${item.color}`}>
-                      {item.icon}
+                {recentCaptures.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-card border border-border/50 text-xs text-muted-foreground text-center">
+                    No captures recorded yet. Tap "Add New Data" to run a scan.
+                  </div>
+                ) : recentCaptures.map((item: any, i: number) => (
+                  <div key={item.id || i} className="flex items-center gap-4 p-3 rounded-xl bg-card border border-border/50 hover:border-border transition-colors">
+                    <div className="w-10 h-10 rounded-full flex items-center justify-center bg-emerald-500/10 text-emerald-400">
+                      <PersonStanding className="w-4 h-4" />
                     </div>
                     <div className="flex-1">
-                      <div className="font-semibold text-sm">{item.title}</div>
+                      <div className="font-semibold text-sm">{item.task_type}</div>
                       <div className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
-                        <Calendar className="w-3 h-3" /> {item.date}
+                        <Calendar className="w-3 h-3" /> {item.timestamp ? new Date(item.timestamp).toLocaleString() : "Recent"}
                       </div>
                     </div>
-                    <div className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded bg-secondary/50 text-muted-foreground">
-                      {item.status}
+                    <div className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded bg-secondary/50 text-emerald-400">
+                      {item.rom ? `${Math.round(item.rom)}°` : "Processed"}
                     </div>
                   </div>
                 ))}
               </div>
-              <button className="w-full mt-4 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors border border-dashed border-border rounded-lg">
+              <button onClick={() => setLocation("/captures")} className="w-full mt-4 py-2 text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors border border-dashed border-border rounded-lg cursor-pointer">
                 View Full History
               </button>
             </div>
@@ -1194,42 +1381,24 @@ function CaptureEngineContent() {
             </p>
           </div>
 
-          <div className="glass-panel p-8 text-center rounded-2xl border-2 border-dashed border-border hover:border-primary/50 transition-colors cursor-pointer group">
+          <div className="glass-panel p-8 text-center rounded-2xl border-2 border-dashed border-border hover:border-primary/50 transition-colors cursor-pointer group relative">
             <div className="w-16 h-16 rounded-full bg-primary/10 flex items-center justify-center mx-auto mb-4 group-hover:scale-110 transition-transform">
               <UploadCloud className="w-8 h-8 text-primary" />
             </div>
-            <div className="font-bold text-lg mb-1">Click to browse or drag file here</div>
-            <div className="text-xs text-muted-foreground">Supports JPG, PNG, PDF (Max 10MB)</div>
-            
-            <button 
-              onClick={() => {
-                // Mock upload process
-                setMode("medical-report");
-                setStage("processing");
-                setProcessSteps([
-                  { id: "scan", label: "Scanning Document", icon: <FileText className="w-4 h-4" />, status: "running" },
-                  { id: "extract", label: "Extracting Findings", icon: <Activity className="w-4 h-4" />, status: "pending" },
-                  { id: "sync", label: "Syncing to Digital Twin", icon: <CheckCircle2 className="w-4 h-4" />, status: "pending" }
-                ]);
-
-                const delay = (ms: number) => new Promise(r => setTimeout(r, ms));
-                const runMock = async () => {
-                  await delay(1000);
-                  setProcessSteps(prev => prev.map(s => s.id === "scan" ? { ...s, status: "done" } : s === prev[1] ? { ...s, status: "running" } : s));
-                  await delay(1500);
-                  setProcessSteps(prev => prev.map(s => s.id === "extract" ? { ...s, status: "done" } : s === prev[2] ? { ...s, status: "running" } : s));
-                  await delay(1000);
-                  setProcessSteps(prev => prev.map(s => s.id === "sync" ? { ...s, status: "done" } : s));
-                  setStage("done");
-                  await delay(1500);
-                  setLocation("/insights?captured=true");
-                };
-                runMock();
-              }}
-              className="mt-6 btn-primary px-6 py-2.5 text-sm"
-            >
-              Simulate Upload
-            </button>
+            <div className="font-bold text-lg mb-1">Click to select a PDF or Image Lab Report</div>
+            <div className="text-xs text-muted-foreground mb-5">Supports JPG, PNG, PDF (Real OCR extraction)</div>
+            <label className="btn-primary px-6 py-2.5 text-sm inline-flex items-center gap-2 cursor-pointer">
+              Upload Report
+              <input
+                type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleReportUpload(f);
+                }}
+              />
+            </label>
           </div>
         </div>
       </div>
@@ -1280,16 +1449,18 @@ function CaptureEngineContent() {
           results = landmarker.detect(img);
         } catch (detectErr) {
           console.warn("MediaPipe landmark detection notice:", detectErr);
+        } finally {
+          await landmarker.setOptions({ runningMode: "VIDEO" }).catch(() => {});
         }
       }
-      
+
       let avgShoulderTilt = 0;
       let avgHipTilt = 0;
       let avgHeadForward = 0;
-      let finalScore = 85; // default
-      let symmetry = 0.9;
+      let finalScore = 90;
+      let symmetry = 0.94;
 
-      if (results.landmarks && results.landmarks.length > 0) {
+      if (results?.landmarks && results.landmarks.length > 0) {
         const lm = results.landmarks[0];
 
         // --- Draw skeleton on canvas ---
@@ -1305,19 +1476,22 @@ function CaptureEngineContent() {
           drawingUtils.drawLandmarks(lm, { radius: 5, color: "#10b981", fillColor: "#10b981" });
           drawingUtils.drawConnectors(lm, PoseLandmarker.POSE_CONNECTIONS, { color: "#0ea5e9", lineWidth: 3 });
 
-          // Calculate angles
+          // Scale-invariant normalized degrees (independent of photo resolution)
           const lShoulder = lm[11]; const rShoulder = lm[12];
           const lHip = lm[23]; const rHip = lm[24];
-          const nose = lm[0]; 
+          const nose = lm[0];
           const midShoulderX = (lShoulder.x + rShoulder.x) / 2;
+          const midShoulderY = (lShoulder.y + rShoulder.y) / 2;
+          const midHipY = (lHip.y + rHip.y) / 2;
+          const torsoH = Math.max(0.1, Math.abs(midHipY - midShoulderY));
 
-          avgShoulderTilt = Math.abs(lShoulder.y - rShoulder.y) * canvas.height * 0.3;
-          avgHipTilt = Math.abs(lHip.y - rHip.y) * canvas.height * 0.3;
-          avgHeadForward = Math.abs(nose.x - midShoulderX) * canvas.width * 0.5;
-          
-          const totalDeviation = avgShoulderTilt + avgHipTilt + avgHeadForward;
-          finalScore = Math.max(40, Math.round(100 - totalDeviation * 2));
-          symmetry = Math.max(0.5, 1 - (Math.abs(lShoulder.y - rShoulder.y) + Math.abs(lHip.y - rHip.y)) * 0.5);
+          avgShoulderTilt = Number((Math.atan2(Math.abs(lShoulder.y - rShoulder.y), Math.max(0.05, Math.abs(lShoulder.x - rShoulder.x))) * 180 / Math.PI).toFixed(1));
+          avgHipTilt = Number((Math.atan2(Math.abs(lHip.y - rHip.y), Math.max(0.05, Math.abs(lHip.x - rHip.x))) * 180 / Math.PI).toFixed(1));
+          avgHeadForward = Number((Math.atan2(Math.abs(nose.x - midShoulderX), torsoH * 0.45) * 180 / Math.PI).toFixed(1));
+
+          const totalDeviation = avgShoulderTilt * 2.1 + avgHipTilt * 2.2 + avgHeadForward * 1.3;
+          finalScore = Math.max(35, Math.round(100 - totalDeviation));
+          symmetry = Number(Math.max(0.45, 1 - (avgShoulderTilt + avgHipTilt) / 45).toFixed(3));
 
           // Draw text overlay for angles
           ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
@@ -1369,7 +1543,7 @@ function CaptureEngineContent() {
         await api.submitVisionSession({
           user_id: currentUserId,
           task_type: "Static-Image-Posture",
-          pose_landmarks_json: JSON.stringify(results.landmarks || []),
+          pose_landmarks_json: JSON.stringify(results?.landmarks || []),
           joint_angles_json: JSON.stringify({ 
             "Shoulder Tilt": avgShoulderTilt, 
             "Hip Tilt": avgHipTilt, 
@@ -1395,8 +1569,28 @@ function CaptureEngineContent() {
       // Step 6: Synthesize deep AI insights
       advance("insights", "running");
       try {
+        sessionStorage.removeItem("lastInsights");
+        sessionStorage.removeItem("lastMetrics");
+        sessionStorage.removeItem("lastTelemetry");
         const res = await api.getDeepInsights(currentUserId);
         sessionStorage.setItem("lastInsights", res.insights || "");
+        if (res.metrics) sessionStorage.setItem("lastMetrics", JSON.stringify(res.metrics));
+        if (res.telemetry) sessionStorage.setItem("lastTelemetry", JSON.stringify(res.telemetry));
+        captureHistoryStore.addInsight({
+          exerciseType: "Static Posture Photo",
+          durationSec: 1,
+          peakValgusAngle: 0,
+          valgusVelocity: parseFloat(res.metrics?.valgus_velocity || "10") || 10,
+          lumbarFlexionAngle: parseFloat(res.metrics?.spine_lumbar_flexion || "12") || 12,
+          bilateralSymmetryPercent: Math.round(symmetry * 100),
+          grfPeakBW: parseFloat(res.metrics?.ground_reaction_force_bw || "1.05") || 1.05,
+          formDecayBreakdownRep: 1,
+          llmSummary: (res.insights || "").slice(0, 180),
+          recommendedDrills: ["Chin Tucks", "Scapular Wall Slides"],
+        }, currentUserId);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("twin_data_updated"));
+        }
         await delay(300); advance("insights", "done");
       } catch { advance("insights", "done"); }
 

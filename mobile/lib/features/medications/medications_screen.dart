@@ -22,11 +22,25 @@ class _MedicationsScreenState extends ConsumerState<MedicationsScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
-    final res = await ref.read(apiClientProvider).getMedications(uid).catchError((_) => <dynamic>[]);
-    if (mounted) setState(() { _meds = res; _loading = false; });
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+    final cached = await api.readLocalCache<List<dynamic>>('medications_$uid');
+    if (mounted && cached != null) {
+      setState(() {
+        _meds = cached;
+        _loading = false;
+      });
+    } else if (_meds.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+    try {
+      final res = await api.getMedications(uid).catchError((_) => cached ?? <dynamic>[]);
+      if (mounted) setState(() { _meds = res; _loading = false; });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
   }
 
   Future<void> _showAddDialog() async {

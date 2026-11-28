@@ -40,9 +40,14 @@ class _WorkoutStrainScreenState extends ConsumerState<WorkoutStrainScreen> {
   Future<void> _load() async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
-    final stats = await api.getWorkoutStats(uid).catchError((_) => <String, dynamic>{});
-    final pain = await api.getPainHistory(uid).catchError((_) => <dynamic>[]);
-    final sore = await api.getMuscleSoreness(uid).catchError((_) => <String, dynamic>{});
+    final results = await Future.wait([
+      api.getWorkoutStats(uid).catchError((_) => <String, dynamic>{}),
+      api.getPainHistory(uid).catchError((_) => <dynamic>[]),
+      api.getMuscleSoreness(uid).catchError((_) => <String, dynamic>{}),
+    ]);
+    final stats = results[0] as Map<String, dynamic>;
+    final pain = results[1] as List<dynamic>;
+    final sore = results[2] as Map<String, dynamic>;
     if (!mounted) return;
     setState(() {
       _acwr = (stats['acwr'] as num?)?.toDouble() ?? 1.05;

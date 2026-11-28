@@ -21,10 +21,24 @@ class _ClinicRosterScreenState extends ConsumerState<ClinicRosterScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
-    final res = await ref.read(apiClientProvider).getClinicRoster().catchError((_) => <dynamic>[]);
-    if (mounted) setState(() { _roster = res; _loading = false; });
+  Future<void> _load({bool forceRefresh = false}) async {
+    final api = ref.read(apiClientProvider);
+    if (forceRefresh) api.resetReachability();
+    final cached = await api.readLocalCache<List<dynamic>>('clinic_roster');
+    if (mounted && cached != null) {
+      setState(() {
+        _roster = cached;
+        _loading = false;
+      });
+    } else if (_roster.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+    try {
+      final res = await api.getClinicRoster().catchError((_) => cached ?? <dynamic>[]);
+      if (mounted) setState(() { _roster = res; _loading = false; });
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
+    }
   }
 
   Future<void> _openPatient(String userId) async {
@@ -35,7 +49,7 @@ class _ClinicRosterScreenState extends ConsumerState<ClinicRosterScreen> {
   @override
   Widget build(BuildContext context) {
     return RefreshIndicator(
-      onRefresh: _load,
+      onRefresh: () => _load(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [

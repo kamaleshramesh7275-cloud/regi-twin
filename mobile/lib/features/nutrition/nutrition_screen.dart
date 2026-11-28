@@ -75,29 +75,59 @@ class _NutritionScreenState extends ConsumerState<NutritionScreen> {
     _load();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
-    final raw = await rootBundle.loadString('assets/data/indian_foods.json');
-    final parsed = (jsonDecode(raw) as List).map((e) => IndianFoodItem.fromJson(Map<String, dynamic>.from(e as Map))).toList();
-
+  Future<void> _load({bool forceRefresh = false}) async {
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
-    final daily = await api.getDailyNutrition(uid).catchError((_) => <String, dynamic>{
-          'totals': {'calories': 0, 'protein_g': 0, 'carbs_g': 0, 'fat_g': 0},
-          'water_ml': 0,
-          'meals': <dynamic>[],
-        });
-    final weekly = await api.getWeeklyNutrition(uid).catchError((_) => <String, dynamic>{'nutrition': <dynamic>[]});
-    final weights = await api.getWeightHistory(uid, limit: 14).catchError((_) => <dynamic>[]);
+    if (forceRefresh) api.resetReachability();
+
+    List<IndianFoodItem> parsed = _foods;
+    if (parsed.isEmpty) {
+      try {
+        final raw = await rootBundle.loadString('assets/data/indian_foods.json');
+        parsed = (jsonDecode(raw) as List)
+            .map((e) => IndianFoodItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      } catch (_) {
+        parsed = const [];
+      }
+    }
+
+    final cachedDaily = await api.readLocalCache<Map<String, dynamic>>('nutrition_daily_${uid}_today');
+    final cachedWeekly = await api.readLocalCache<Map<String, dynamic>>('nutrition_weekly_$uid');
+    final cachedWeights = await api.readLocalCache<List<dynamic>>('weight_history_${uid}_14');
 
     if (mounted) {
       setState(() {
         _foods = parsed;
-        _daily = daily;
-        _weekly = weekly;
-        _weightHistory = weights;
-        _loading = false;
+        if (cachedDaily != null) _daily = cachedDaily;
+        if (cachedWeekly != null) _weekly = cachedWeekly;
+        if (cachedWeights != null) _weightHistory = cachedWeights;
+        if (parsed.isNotEmpty || cachedDaily != null) {
+          _loading = false;
+        }
       });
+    }
+
+    try {
+      final results = await Future.wait([
+        api.getDailyNutrition(uid).catchError((_) => cachedDaily ?? <String, dynamic>{
+              'totals': {'calories': 0, 'protein_g': 0, 'carbs_g': 0, 'fat_g': 0},
+              'water_ml': 0,
+              'meals': <dynamic>[],
+            }),
+        api.getWeeklyNutrition(uid).catchError((_) => cachedWeekly ?? <String, dynamic>{'nutrition': <dynamic>[]}),
+        api.getWeightHistory(uid, limit: 14).catchError((_) => cachedWeights ?? <dynamic>[]),
+      ]);
+      if (mounted) {
+        setState(() {
+          _daily = results[0] as Map<String, dynamic>;
+          _weekly = results[1] as Map<String, dynamic>;
+          _weightHistory = results[2] as List<dynamic>;
+          _loading = false;
+        });
+      }
+    } finally {
+      if (mounted && _loading) setState(() => _loading = false);
     }
   }
 

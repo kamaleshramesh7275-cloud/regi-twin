@@ -64,18 +64,24 @@ class _WorkoutLoggerScreenState extends ConsumerState<WorkoutLoggerScreen> {
 
   Future<void> _init() async {
     final prefs = await SharedPreferences.getInstance();
-    final catalog = await loadBundledExercises();
+    List<ExerciseItem> catalog = [];
+    try {
+      catalog = await loadBundledExercises();
+    } catch (_) {}
+
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
     final api = ref.read(apiClientProvider);
-    final past = await api.getWorkouts(uid).catchError((_) => <dynamic>[]);
-    final tmpls = await api.getWorkoutTemplates(uid).catchError((_) => <dynamic>[]);
+    final results = await Future.wait([
+      api.getWorkouts(uid).catchError((_) => <dynamic>[]),
+      api.getWorkoutTemplates(uid).catchError((_) => <dynamic>[]),
+    ]);
     if (mounted) {
       setState(() {
         _autoRestEnabled = prefs.getBool('setting_auto_rest') ?? true;
         _hapticsEnabled = prefs.getBool('setting_haptics') ?? true;
         _catalog = catalog;
-        _pastWorkouts = past;
-        _templates = tmpls;
+        _pastWorkouts = results[0];
+        _templates = results[1];
       });
     }
   }

@@ -8,24 +8,52 @@ import { Sidebar } from "./components/Sidebar";
 import HoloModel3D from "./HoloModel3D";
 import type { ZoneRisk, ZoneId } from "./HoloModel3D";
 import { auth } from "./firebase";
+import { useAuth } from "./context/AuthContext";
 import { api } from "./api";
 import { captureHistoryStore } from "./lib/captureHistoryStore";
 import { BilateralSymmetryRadar } from "./components/BilateralSymmetryRadar";
 import { GRFEstimatorPanel } from "./components/GRFEstimatorPanel";
-import { SpinalSegmentationView } from "./components/SpinalSegmentationView";
+import { SpinalSegmentationView, type SpinalSegmentData } from "./components/SpinalSegmentationView";
 import { ValgusVelocityAlert } from "./components/ValgusVelocityAlert";
-import { FormDecayTracker } from "./components/FormDecayTracker";
+import { FormDecayTracker, type RepDecayData } from "./components/FormDecayTracker";
 
-const BASE_ZONES: ZoneRisk = {
-  head: 15, neck: 25, chest: 20, lumbar: 45,
-  left_shoulder: 30, right_shoulder: 20,
-  left_arm: 15, right_arm: 15, left_forearm: 10, right_forearm: 10,
-  left_hip: 40, right_hip: 25, left_thigh: 50, right_thigh: 20,
-  left_knee: 65, right_knee: 30, left_shin: 25, right_shin: 20,
-  left_ankle: 35, right_ankle: 20
-};
+const EMPTY_ZONES: ZoneRisk = {};
+
+function buildHorizonTrajectory(
+  backendTraj: any,
+  horizon: "30d" | "90d" | "180d",
+  reinjuryProb: number,
+  reductionPct: number
+) {
+  const totalDays = horizon === "30d" ? 30 : horizon === "90d" ? 90 : 180;
+  if (Array.isArray(backendTraj) && backendTraj.length > 0) {
+    return backendTraj;
+  }
+
+  const p30 = backendTraj?.["30d"];
+  const p90 = backendTraj?.["90d"] || p30;
+  const p180 = backendTraj?.["180d"] || p90;
+  const strainMul = Math.max(0.4, 1 - reductionPct / 100);
+  const points: { day: number; baseline: number; counterfactual: number; withRehab: number }[] = [];
+  const step = Math.max(2, Math.floor(totalDays / 15));
+
+  for (let d = 0; d <= totalDays; d += step) {
+    const frac = totalDays > 0 ? d / totalDays : 0;
+    const anchor = d <= 30 ? p30 : d <= 90 ? p90 : p180;
+    const baseAcwr = Number(anchor?.acwr_baseline ?? 1.15);
+    const rehabProb = Number(anchor?.reinjury_prob ?? reinjuryProb);
+    const baseline = Math.min(95, Math.max(5, Math.round(baseAcwr * 28 + Math.sin(frac * Math.PI) * 4)));
+    const withRehab = Math.min(95, Math.max(5, Math.round(rehabProb * (1 - frac * 0.08))));
+    const counterfactual = Math.min(98, Math.max(baseline, Math.round(withRehab / strainMul)));
+    points.push({ day: d, baseline, counterfactual, withRehab });
+  }
+  return points;
+}
 
 export default function SimulatorPage() {
+  const { user } = useAuth();
+  const resolvedUid = user?.uid || auth.currentUser?.uid || "dev-athlete";
+
   // Activity Controls
   const [activity, setActivity] = useState("Squats & Lifts");
   const [duration, setDuration] = useState(45);
@@ -43,28 +71,70 @@ export default function SimulatorPage() {
   const [emgBiofeedback, setEmgBiofeedback] = useState(true);
   const [deloadTaper, setDeloadTaper] = useState(false);
 
-  // 3D Mesh Target Filter
+  // 3D Mesh Target Filter & Selection
   const [targetFilter, setTargetFilter] = useState<"all" | "arms" | "knees">("all");
+  const [selectedZone, setSelectedZone] = useState<ZoneId | null>(null);
+
+  // User Baseline & Telemetry State
+  const [baselineZones, setBaselineZones] = useState<ZoneRisk>(EMPTY_ZONES);
+  const [deepTelemetry, setDeepTelemetry] = useState<any>(null);
 
   // Simulation Results & State
   const [simulated, setSimulated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [horizon, setHorizon] = useState<"30d" | "90d" | "180d">("90d");
-  const [zoneRisk, setZoneRisk] = useState<ZoneRisk>(BASE_ZONES);
-  const [acwrRatio, setAcwrRatio] = useState(1.15);
-  const [injuryRiskScore, setInjuryRiskScore] = useState(38);
+  const [zoneRisk, setZoneRisk] = useState<ZoneRisk>(EMPTY_ZONES);
+  const [acwrRatio, setAcwrRatio] = useState(1.0);
+  const [injuryRiskScore, setInjuryRiskScore] = useState(0);
+  const [rehabBenefitPct, setRehabBenefitPct] = useState(0);
   const [trajectoryData, setTrajectoryData] = useState<{ day: number; baseline: number; counterfactual: number; withRehab: number }[]>([]);
   const [appliedNotice, setAppliedNotice] = useState(false);
+
+  const fetchUserBaseline = useCallback(async () => {
+    try {
+      const [dash, deep] = await Promise.all([
+        api.getDashboard(resolvedUid).catch(() => null),
+        api.getDeepInsights(resolvedUid).catch(() => null),
+      ]);
+      const zones = dash?.zone_risks || EMPTY_ZONES;
+      setBaselineZones(zones);
+      setDeepTelemetry(deep?.telemetry || null);
+      if (deep?.metrics?.task_type) {
+        const t = String(deep.metrics.task_type).toLowerCase();
+        if (t.includes("bicep") || t.includes("curl")) setTargetFilter("arms");
+        else if (t.includes("squat")) setTargetFilter("knees");
+      }
+    } catch (e) {
+      console.warn("Failed loading baseline for simulator:", e);
+    }
+  }, [resolvedUid]);
+
+  useEffect(() => {
+    fetchUserBaseline();
+    window.addEventListener("twin_data_updated", fetchUserBaseline);
+    window.addEventListener("twin_data_deleted", fetchUserBaseline);
+    return () => {
+      window.removeEventListener("twin_data_updated", fetchUserBaseline);
+      window.removeEventListener("twin_data_deleted", fetchUserBaseline);
+    };
+  }, [fetchUserBaseline]);
 
   // Dynamic Reactive Simulation Calculation
   const runSimulation = useCallback(async () => {
     setLoading(true);
-    const userId = auth.currentUser?.uid || "demo_user";
     const intensityFactor = intensity.includes("High") || intensity.includes("Maximal") ? 1.4 : intensity.includes("Moderate") ? 1.1 : 0.8;
+    const targetLimb = targetFilter === "arms" ? "upper_limb" : targetFilter === "knees" ? "lower_limb" : "full_body";
+
+    let activeCountReduction = 0;
+    if (eccentricLoading) activeCountReduction += 18;
+    if (manualTherapy) activeCountReduction += 12;
+    if (emgBiofeedback) activeCountReduction += 15;
+    if (deloadTaper) activeCountReduction += 25;
+    const expectedReductionPct = Math.min(60, activeCountReduction);
 
     try {
       // Attempt call to backend POST /analytics/simulate
-      const res = await api.simulateWhatIf(userId, {
+      const res = await api.simulateWhatIf(resolvedUid, {
         activity,
         duration_minutes: duration,
         intensity,
@@ -72,6 +142,7 @@ export default function SimulatorPage() {
         sleep_hours: sleepHours,
         protein_g: proteinIntake,
         hydration_l: hydrationLiters,
+        target_limb: targetLimb,
         rehab_protocols: {
           eccentric_loading: eccentricLoading,
           manual_therapy: manualTherapy,
@@ -81,12 +152,16 @@ export default function SimulatorPage() {
       });
 
       if (res && res.trajectory) {
-        setAcwrRatio(res.acwr_ratio || 1.15);
-        setInjuryRiskScore(res.reinjury_probability || 35);
+        const effAcwr = Number(res.acwr_effective ?? res.acwr_ratio ?? 1.1);
+        const reinjuryPct = Math.round(Number(res.reinjury_probability ?? 0));
+        const reduction = Math.round(Number(res.treatment_impact?.strain_reduction_percent ?? expectedReductionPct));
+        setAcwrRatio(effAcwr);
+        setInjuryRiskScore(reinjuryPct);
+        setRehabBenefitPct(reduction);
         if (res.zone_risks) {
           setZoneRisk(res.zone_risks);
         }
-        setTrajectoryData(res.trajectory);
+        setTrajectoryData(buildHorizonTrajectory(res.trajectory, horizon, reinjuryPct, reduction));
         setSimulated(true);
         setLoading(false);
         return;
@@ -98,40 +173,28 @@ export default function SimulatorPage() {
     // Client-side Fallback Simulation Engine
     const loadVolume = (duration / 30) * weeklySessions * intensityFactor;
     const recoveryScore = (sleepHours / 8) * (proteinIntake / 130) * (hydrationLiters / 3);
-    
-    // Strain reduction multiplier from active rehab protocols
-    let strainReduction = 1.0;
-    if (eccentricLoading) strainReduction -= 0.18;
-    if (manualTherapy) strainReduction -= 0.12;
-    if (emgBiofeedback) strainReduction -= 0.15;
-    if (deloadTaper) strainReduction -= 0.25;
-    strainReduction = Math.max(0.4, strainReduction);
+    const strainReduction = Math.max(0.4, 1.0 - expectedReductionPct / 100);
 
-    const calculatedAcwr = parseFloat((0.85 + (loadVolume * 0.12) / Math.max(0.5, recoveryScore)).toFixed(2));
-    const rawInjuryRisk = Math.min(95, Math.max(10, Math.round(calculatedAcwr * 32 * strainReduction)));
+    const calculatedAcwr = parseFloat((0.75 + (loadVolume * 0.12) / Math.max(0.5, recoveryScore)).toFixed(2));
+    const rawInjuryRisk = Math.min(95, Math.max(5, Math.round(calculatedAcwr * 28 * strainReduction)));
 
-    // Zone risk updates
-    const multiplier = calculatedAcwr > 1.3 ? 1.35 : calculatedAcwr < 0.9 ? 0.85 : 1.05;
-    const updatedZones: ZoneRisk = { ...BASE_ZONES };
+    const multiplier = calculatedAcwr > 1.3 ? 1.3 : calculatedAcwr < 0.9 ? 0.85 : 1.0;
+    const seedZones = Object.keys(baselineZones).length > 0 ? baselineZones : EMPTY_ZONES;
+    const updatedZones: ZoneRisk = { ...seedZones };
     (Object.keys(updatedZones) as ZoneId[]).forEach((z) => {
-      const cur = BASE_ZONES[z] || 20;
-      let factor = multiplier * strainReduction;
-      if (z === "left_knee" || z === "lumbar" || z === "left_thigh") {
-        updatedZones[z] = Math.min(95, Math.round(cur * factor * 1.25));
-      } else {
-        updatedZones[z] = Math.min(90, Math.round(cur * factor));
-      }
+      const cur = Number(seedZones[z] || 0);
+      const factor = multiplier * strainReduction;
+      updatedZones[z] = Math.min(95, Math.round(cur * factor));
     });
 
-    // Generate Trajectory Curves (30, 90, or 180 points)
     const totalDays = horizon === "30d" ? 30 : horizon === "90d" ? 90 : 180;
     const traj: { day: number; baseline: number; counterfactual: number; withRehab: number }[] = [];
-    const step = Math.max(1, Math.floor(totalDays / 15));
+    const step = Math.max(2, Math.floor(totalDays / 15));
 
     for (let d = 0; d <= totalDays; d += step) {
-      const baseRisk = Math.min(90, Math.round(45 + Math.sin(d / 15) * 8 + (d / totalDays) * 15));
-      const cfRisk = Math.min(95, Math.round(rawInjuryRisk + Math.sin(d / 10) * 12 + (d / totalDays) * 10));
-      const rehabRisk = Math.max(10, Math.round(cfRisk * strainReduction * (1 - (d / totalDays) * 0.25)));
+      const baseRisk = Math.min(90, Math.round(25 + calculatedAcwr * 15 + Math.sin(d / 15) * 6));
+      const cfRisk = Math.min(95, Math.round(rawInjuryRisk / strainReduction));
+      const rehabRisk = Math.max(5, Math.round(cfRisk * strainReduction * (1 - (d / totalDays) * 0.2)));
 
       traj.push({
         day: d,
@@ -143,22 +206,27 @@ export default function SimulatorPage() {
 
     setAcwrRatio(calculatedAcwr);
     setInjuryRiskScore(rawInjuryRisk);
+    setRehabBenefitPct(expectedReductionPct);
     setZoneRisk(updatedZones);
     setTrajectoryData(traj);
     setSimulated(true);
     setLoading(false);
-  }, [activity, duration, intensity, weeklySessions, sleepHours, proteinIntake, hydrationLiters, eccentricLoading, manualTherapy, emgBiofeedback, deloadTaper, horizon]);
+  }, [resolvedUid, activity, duration, intensity, weeklySessions, sleepHours, proteinIntake, hydrationLiters, eccentricLoading, manualTherapy, emgBiofeedback, deloadTaper, horizon, targetFilter, baselineZones]);
 
   useEffect(() => {
     runSimulation();
   }, [runSimulation]);
 
-  const handleLoadLastCaptureBaseline = () => {
-    const latest = captureHistoryStore.getLatest();
+  const handleLoadLastCaptureBaseline = async () => {
+    await fetchUserBaseline();
+    const latest = captureHistoryStore.getLatest(resolvedUid);
     if (latest) {
       setActivity(latest.exerciseType);
       setDuration(Math.round(latest.durationSec / 60) || 30);
       setIntensity(latest.valgusVelocity > 120 ? "High (RPE 8-9)" : "Moderate (RPE 6-7)");
+    }
+    if (Object.keys(baselineZones).length > 0) {
+      setZoneRisk(baselineZones);
     }
   };
 
@@ -213,10 +281,12 @@ export default function SimulatorPage() {
             </button>
             <button 
               onClick={() => {
-                setZoneRisk(BASE_ZONES);
+                setZoneRisk(baselineZones);
+                setSelectedZone(null);
                 setSimulated(false);
-                setAcwrRatio(1.15);
-                setInjuryRiskScore(38);
+                setAcwrRatio(1.0);
+                setInjuryRiskScore(0);
+                setRehabBenefitPct(0);
                 setEccentricLoading(false);
                 setManualTherapy(false);
                 setEmgBiofeedback(false);
@@ -486,7 +556,7 @@ export default function SimulatorPage() {
                 <div className="bg-slate-950 border border-slate-800 p-3.5 rounded-xl">
                   <div className="pt-section-label mb-1">Rehab Benefit</div>
                   <div className="font-mono text-2xl font-bold text-teal-400">
-                    {eccentricLoading || manualTherapy || emgBiofeedback || deloadTaper ? "-38%" : "0%"}
+                    {rehabBenefitPct > 0 ? `-${rehabBenefitPct}%` : "0%"}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-1">
                     Peak load reduction
@@ -584,22 +654,102 @@ export default function SimulatorPage() {
               </div>
 
               <div className="flex-1 w-full relative">
-                <HoloModel3D 
-                  riskData={activeZoneRisk} 
-                  selectedZone={null}
-                  onZoneClick={(z: ZoneId) => console.log("Selected zone:", z)}
-                />
+                {(() => {
+                  const strainMul = Math.max(0.4, 1 - rehabBenefitPct / 100);
+                  const baseValgus = Number(deepTelemetry?.valgus_velocity_deg_s ?? (14 + injuryRiskScore * 0.45));
+                  const simValgusVel = Math.round(baseValgus * (0.7 + acwrRatio * 0.35) * strainMul);
+                  const simValgusAccel = Math.round(Number(deepTelemetry?.angular_accel_deg_s2 ?? (simValgusVel * 4.2)) * strainMul);
+                  const baseSym = Math.round(Math.max(55, Math.min(99, 100 - injuryRiskScore * 0.35 + (rehabBenefitPct * 0.25))));
+                  return (
+                    <HoloModel3D 
+                      riskData={activeZoneRisk} 
+                      selectedZone={selectedZone}
+                      onZoneClick={(z: ZoneId) => setSelectedZone(prev => prev === z ? null : z)}
+                      scanFilter={targetFilter === "arms" ? "biceps-curls" : targetFilter === "knees" ? "squats" : "all"}
+                      sessionMetrics={{
+                        bilateral_symmetry: `${baseSym}%`,
+                        valgus_velocity: `${simValgusVel} °/s`,
+                        angular_acceleration: `${simValgusAccel} °/s²`,
+                        reps_decay: `${Math.max(0, Math.round(injuryRiskScore * 0.28 * strainMul))}% Projected`,
+                      }}
+                    />
+                  );
+                })()}
               </div>
             </div>
 
-            {/* Biomechanical Diagnostic Panels */}
-            <div className="space-y-4">
-              <BilateralSymmetryRadar />
-              <GRFEstimatorPanel />
-              <SpinalSegmentationView />
-              <ValgusVelocityAlert />
-              <FormDecayTracker />
-            </div>
+            {/* Biomechanical Diagnostic Panels (reactive to simulated workload & baseline telemetry) */}
+            {(() => {
+              const strainMul = Math.max(0.4, 1 - rehabBenefitPct / 100);
+              const loadFactor = Math.max(0.6, Math.min(1.6, acwrRatio));
+              const intensityMul = intensity.includes("High") || intensity.includes("Maximal") ? 1.35 : intensity.includes("Moderate") ? 1.05 : 0.78;
+              const baseJoints = Array.isArray(deepTelemetry?.joints) && deepTelemetry.joints.length > 0
+                ? deepTelemetry.joints
+                : [
+                    { jointName: targetFilter === "arms" ? "Elbow Flexion" : "Hip Extension", leftAngle: 44, rightAngle: Math.round(44 * (1 - injuryRiskScore * 0.002)), leftVelocity: 110, rightVelocity: 105, unit: "deg" },
+                    { jointName: targetFilter === "arms" ? "Shoulder Elevation" : "Knee Flexion", leftAngle: 122, rightAngle: Math.round(122 * (1 - injuryRiskScore * 0.002)), leftVelocity: 185, rightVelocity: 175, unit: "deg" },
+                    { jointName: "Trunk Lean", leftAngle: Math.round(8 + acwrRatio * 4), rightAngle: Math.round(8 + acwrRatio * 3.5), leftVelocity: 40, rightVelocity: 38, unit: "deg" },
+                    { jointName: "Valgus Drift", leftAngle: parseFloat((1.5 + injuryRiskScore * 0.08 * strainMul).toFixed(1)), rightAngle: parseFloat((1.2 + injuryRiskScore * 0.04 * strainMul).toFixed(1)), leftVelocity: 45, rightVelocity: 36, unit: "deg" },
+                  ];
+
+              const simJoints = baseJoints.map((j: any) => ({
+                ...j,
+                leftVelocity: Math.round(Number(j.leftVelocity || 80) * intensityMul),
+                rightVelocity: Math.round(Number(j.rightVelocity || 80) * intensityMul * Math.min(1, 0.9 + (1 - strainMul) * 0.15)),
+              }));
+
+              const simWeightKg = Number(deepTelemetry?.user_weight_kg ?? 72);
+              const simPeakAccY = parseFloat((Number(deepTelemetry?.peak_acc_y ?? 1.8) * intensityMul * (0.75 + loadFactor * 0.25) * strainMul).toFixed(2));
+
+              const baseSpine: SpinalSegmentData[] = Array.isArray(deepTelemetry?.spinal_segments) && deepTelemetry.spinal_segments.length > 0
+                ? deepTelemetry.spinal_segments
+                : [
+                    { region: "Cervical (Neck)", currentAngle: Math.round(10 + (zoneRisk.neck ?? 0) * 0.12 * strainMul), optimalRange: "0° - 15°", status: "Optimal", description: "Projected cervical loading under modeled session volume." },
+                    { region: "Thoracic (Upper Back)", currentAngle: Math.round(26 + (zoneRisk.chest ?? 0) * 0.14 * strainMul), optimalRange: "20° - 40°", status: "Optimal", description: "Modeled upper torso shear stress." },
+                    { region: "Lumbar (Lower Back)", currentAngle: Math.round(18 + (zoneRisk.lumbar ?? 0) * 0.18 * strainMul), optimalRange: "15° - 25°", status: "Watch", description: "Projected L4/L5 compressive fatigue." },
+                  ];
+
+              const simSpine: SpinalSegmentData[] = baseSpine.map((seg) => {
+                const modAngle = Math.max(4, Math.round(seg.currentAngle * (0.85 + loadFactor * 0.2) * (0.75 + strainMul * 0.25)));
+                const isLumbar = seg.region.includes("Lumbar");
+                const isNeck = seg.region.includes("Cervical");
+                const warnThresh = isNeck ? 18 : isLumbar ? 25 : 42;
+                const watchThresh = isNeck ? 14 : isLumbar ? 21 : 36;
+                return {
+                  ...seg,
+                  currentAngle: modAngle,
+                  status: modAngle > warnThresh ? "Warning" : modAngle > watchThresh ? "Watch" : "Optimal",
+                };
+              });
+
+              const simValgusVel = Math.round(Number(deepTelemetry?.valgus_velocity_deg_s ?? (15 + injuryRiskScore * 0.55)) * loadFactor * strainMul);
+              const simValgusAccel = Math.round(Number(deepTelemetry?.angular_accel_deg_s2 ?? (simValgusVel * 4.5)) * loadFactor * strainMul);
+
+              const baseReps: RepDecayData[] = Array.isArray(deepTelemetry?.form_decay_reps) && deepTelemetry.form_decay_reps.length > 0
+                ? deepTelemetry.form_decay_reps
+                : Array.from({ length: 6 }, (_, idx) => ({
+                    repNumber: idx + 1,
+                    symmetryScore: Math.max(55, Math.round(97 - idx * (injuryRiskScore * 0.08 * strainMul))),
+                    valgusAngle: parseFloat((1.2 + idx * 0.55 * strainMul).toFixed(1)),
+                    repTempoSec: parseFloat((1.8 + idx * 0.14).toFixed(1)),
+                  }));
+
+              const simReps: RepDecayData[] = baseReps.map((r, i) => ({
+                ...r,
+                symmetryScore: Math.min(99, Math.max(45, Math.round(r.symmetryScore + (rehabBenefitPct * 0.15) - Math.max(0, acwrRatio - 1.1) * (i * 1.5)))),
+                valgusAngle: parseFloat(Math.max(0.5, r.valgusAngle * loadFactor * strainMul).toFixed(1)),
+              }));
+
+              return (
+                <div className="space-y-4">
+                  <BilateralSymmetryRadar joints={simJoints} />
+                  <GRFEstimatorPanel userWeightKg={simWeightKg} peakAccelerationY={simPeakAccY} />
+                  <SpinalSegmentationView segments={simSpine} />
+                  <ValgusVelocityAlert angularVelocityDegSec={simValgusVel} angularAccelDegSec2={simValgusAccel} />
+                  <FormDecayTracker reps={simReps} />
+                </div>
+              );
+            })()}
 
           </div>
 

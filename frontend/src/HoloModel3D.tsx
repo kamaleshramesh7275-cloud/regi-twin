@@ -5,7 +5,7 @@ import { EffectComposer, Bloom, Vignette } from "@react-three/postprocessing";
 import * as THREE from "three";
 import { OBJLoader } from "three-stdlib";
 import HoloOverlay from "./HoloOverlay";
-import { AlertTriangle, Flame, Layers, Sparkles, FlaskConical, ChevronDown, ChevronUp, ExternalLink } from "lucide-react";
+import { AlertTriangle, Flame, Layers, Sparkles, FlaskConical, ChevronDown, ChevronUp, ExternalLink, RotateCw } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useAvatar } from "./AvatarContext";
 import { Link } from "wouter";
@@ -41,6 +41,23 @@ export interface HoloModel3DProps {
   scanFilter?: "biceps-curls" | "squats" | "all";
   /** Live or session dynamic metrics to overlay on targeted joints */
   sessionMetrics?: Record<string, string>;
+  /** Real measured postural tilt/lean angles (degrees) to articulate twin posture */
+  poseAngles?: {
+    shoulderTiltDeg?: number;
+    hipTiltDeg?: number;
+    headForwardDeg?: number;
+    trunkLeanDeg?: number;
+  };
+}
+
+type CameraAnglePreset = "front" | "side" | "back";
+
+function getZonePinColor(risk: number, isSelected: boolean): string {
+  if (isSelected) return "#00e5ff";
+  if (risk >= 65) return "#ef4444";
+  if (risk >= 30) return "#f97316";
+  if (risk > 0) return "#eab308";
+  return "#10b981";
 }
 
 const HEAT_ZONES: ZoneId[] = [
@@ -313,8 +330,12 @@ function RealHumanoid3D({
   riskData, confidenceData, selectedZone, onZoneClick, onLogPainClick,
   heatMapEnabled = true, preset = "ecorche",
   regionalInsights = [],
+  sessionMetrics,
+  scanFilter,
+  poseAngles,
 }: HoloModel3DProps & { heatMapEnabled?: boolean; preset?: SkinPreset }) {
   const { userHeight } = useAvatar();
+  const bodyGroupRef = useRef<THREE.Group>(null);
   
   // Use the static OBJ mesh
   const obj = useLoader(OBJLoader, "/models/FinalBaseMesh.obj");
@@ -343,28 +364,28 @@ function RealHumanoid3D({
     c.position.set(0, 0, 0);
     c.updateMatrixWorld(true);
 
-    // ── Hardcoded anatomical positions for the static OBJ mesh ─────────────────
+    // ── Verified A-pose anatomical zone centers matching FinalBaseMesh.obj ─────
     const basePositions: Record<ZoneId, [number, number, number]> = {
-      head:           [0, 1.72, 0.02],
-      neck:           [0, 1.55, 0.02],
-      chest:          [0, 1.36, 0.08],
-      lumbar:         [0, 1.12, 0.05],
-      left_shoulder:  [0.21, 1.42, 0.0],
-      right_shoulder: [-0.21, 1.42, 0.0],
-      left_arm:       [0.28, 1.22, -0.02],
-      right_arm:      [-0.28, 1.22, -0.02],
-      left_forearm:   [0.34, 1.02, -0.03],
-      right_forearm:  [-0.34, 1.02, -0.03],
-      left_hip:       [0.12, 0.95, 0.03],
-      right_hip:      [-0.12, 0.95, 0.03],
-      left_thigh:     [0.12, 0.72, 0.04],
-      right_thigh:    [-0.12, 0.72, 0.04],
-      left_knee:      [0.12, 0.48, 0.06],
-      right_knee:     [-0.12, 0.48, 0.06],
-      left_shin:      [0.11, 0.28, 0.05],
-      right_shin:     [-0.11, 0.28, 0.05],
-      left_ankle:     [0.10, 0.08, 0.03],
-      right_ankle:    [-0.10, 0.08, 0.03],
+      head:           [0, 1.68, 0.02],
+      neck:           [0, 1.54, 0.01],
+      chest:          [0, 1.37, 0.06],
+      lumbar:         [0, 1.13, 0.04],
+      left_shoulder:  [0.20, 1.43, -0.02],
+      right_shoulder: [-0.20, 1.43, -0.02],
+      left_arm:       [0.29, 1.26, -0.04],
+      right_arm:      [-0.29, 1.26, -0.04],
+      left_forearm:   [0.40, 1.03, -0.04],
+      right_forearm:  [-0.40, 1.03, -0.04],
+      left_hip:       [0.10, 0.94, 0.02],
+      right_hip:      [-0.10, 0.94, 0.02],
+      left_thigh:     [0.10, 0.72, 0.02],
+      right_thigh:    [-0.10, 0.72, 0.02],
+      left_knee:      [0.10, 0.51, 0.03],
+      right_knee:     [-0.10, 0.51, 0.03],
+      left_shin:      [0.10, 0.30, 0.01],
+      right_shin:     [-0.10, 0.30, 0.01],
+      left_ankle:     [0.10, 0.10, 0.03],
+      right_ankle:    [-0.10, 0.10, 0.03],
     };
 
     const positions: Partial<Record<ZoneId, [number, number, number]>> = {};
@@ -496,17 +517,33 @@ function RealHumanoid3D({
     return { cloned: c, jointPositions: positions };
   }, [obj, userHeight, preset]);
 
-  // Sync uniforms every frame
+  // Sync uniforms & subtle postural articulation / breathing every frame
   useFrame((state) => {
+    const t = state.clock.getElapsedTime();
     const u = uniformsRef.current;
-    u.uTime.value       = state.clock.getElapsedTime();
+    u.uTime.value       = t;
     u.uHeatOpacity.value= heatMapEnabled ? 1.0 : 0.0;
     u.uSkinMode.value   = preset === "thermal" ? 1.0 : 0.0;
+
+    if (bodyGroupRef.current) {
+      const trunkRad = THREE.MathUtils.degToRad(Math.max(-18, Math.min(18, (poseAngles?.trunkLeanDeg ?? 0) * 0.45)));
+      const shoulderRad = THREE.MathUtils.degToRad(Math.max(-12, Math.min(12, (poseAngles?.shoulderTiltDeg ?? 0) * 0.45)));
+      const breath = 1 + Math.sin(t * 1.8) * 0.004;
+      bodyGroupRef.current.rotation.x = THREE.MathUtils.lerp(bodyGroupRef.current.rotation.x, trunkRad, 0.08);
+      bodyGroupRef.current.rotation.z = THREE.MathUtils.lerp(bodyGroupRef.current.rotation.z, shoulderRad, 0.08);
+      bodyGroupRef.current.scale.set(1, breath, 1);
+      bodyGroupRef.current.updateMatrixWorld();
+    }
 
     let selIdx = -1;
     HEAT_ZONES.forEach((zone, idx) => {
       const pos = jointPositions[zone];
-      if (pos) u.uHeatCenters.value[idx].set(...pos);
+      if (pos) {
+        u.uHeatCenters.value[idx].set(...pos);
+        if (bodyGroupRef.current) {
+          u.uHeatCenters.value[idx].applyMatrix4(bodyGroupRef.current.matrixWorld);
+        }
+      }
       
       // Force selection heatmap activation on click even for baseline 0% risk zones
       const isSel = selectedZone === zone;
@@ -521,7 +558,7 @@ function RealHumanoid3D({
   });
 
   return (
-    <group>
+    <group ref={bodyGroupRef}>
       <primitive object={cloned} />
 
       {/* Visible joint pin markers and raycast targets for ALL 20 anatomical body parts */}
@@ -531,6 +568,8 @@ function RealHumanoid3D({
         const risk = riskData[zone] ?? 0;
         const isSelected = selectedZone === zone;
         const hitRadius = zone.includes("chest") || zone.includes("lumbar") ? 0.22 : zone.includes("thigh") ? 0.18 : 0.14;
+        const pinColor = getZonePinColor(risk, isSelected);
+        const pinSize = isSelected ? 0.024 : risk >= 30 ? 0.019 : 0.014;
 
         return (
           <group key={zone} position={pos}>
@@ -545,12 +584,38 @@ function RealHumanoid3D({
               <meshBasicMaterial />
             </mesh>
 
+            {/* Visible anatomical joint pin */}
+            <mesh
+              onClick={(e) => { e.stopPropagation(); onZoneClick(zone); }}
+              onPointerOver={(e) => { e.stopPropagation(); document.body.style.cursor = "pointer"; }}
+              onPointerOut={() => { document.body.style.cursor = "auto"; }}
+            >
+              <sphereGeometry args={[pinSize, 14, 14]} />
+              <meshStandardMaterial
+                color={pinColor}
+                emissive={pinColor}
+                emissiveIntensity={isSelected ? 1.8 : risk >= 30 ? 1.1 : 0.45}
+                roughness={0.2}
+                metalness={0.1}
+              />
+            </mesh>
+
+            {/* Outer selection/strain halo ring */}
+            {(isSelected || risk >= 30) && (
+              <mesh rotation={[Math.PI / 2, 0, 0]}>
+                <ringGeometry args={[pinSize * 1.45, pinSize * 2.1, 24]} />
+                <meshBasicMaterial color={pinColor} transparent opacity={isSelected ? 0.9 : 0.55} side={THREE.DoubleSide} />
+              </mesh>
+            )}
+
             {selectedZone === zone && (
               <InfoCard 
                 zoneId={zone} 
                 risk={risk} 
                 position={[0, 0.08, 0]} 
                 onLogPainClick={onLogPainClick}
+                sessionMetrics={sessionMetrics}
+                scanFilter={scanFilter}
               />
             )}
           </group>
@@ -588,10 +653,52 @@ function ModelLoadingOverlay() {
   );
 }
 
+// ── Camera Angle Preset Controller ─────────────────────────────────────────
+function CameraRig({
+  angle,
+  angleTrigger,
+  controlsRef,
+  isMobile,
+}: {
+  angle: CameraAnglePreset;
+  angleTrigger: number;
+  controlsRef: React.RefObject<any>;
+  isMobile: boolean;
+}) {
+  const animGoal = useRef<THREE.Vector3 | null>(null);
+
+  useEffect(() => {
+    if (angleTrigger === 0) return;
+    const dist = isMobile ? 3.8 : 3.1;
+    if (angle === "front") animGoal.current = new THREE.Vector3(0, 0.88, dist);
+    else if (angle === "side") animGoal.current = new THREE.Vector3(dist, 0.88, 0.05);
+    else animGoal.current = new THREE.Vector3(0, 0.88, -dist);
+  }, [angle, angleTrigger, isMobile]);
+
+  useFrame(({ camera }) => {
+    if (!animGoal.current) return;
+    camera.position.lerp(animGoal.current, 0.14);
+    if (controlsRef.current) {
+      controlsRef.current.target.set(0, 0.88, 0);
+      controlsRef.current.update();
+    }
+    if (camera.position.distanceTo(animGoal.current) < 0.02) {
+      camera.position.copy(animGoal.current);
+      animGoal.current = null;
+    }
+  });
+
+  return null;
+}
+
 // ── Main HoloModel3D Viewport ─────────────────────────────────────────────────
 export default function HoloModel3D(props: HoloModel3DProps) {
   const [heatMapEnabled, setHeatMapEnabled] = useState(true);
   const [preset, setPreset] = useState<SkinPreset>("ecorche");
+  const [cameraAngle, setCameraAngle] = useState<CameraAnglePreset>("front");
+  const [angleTrigger, setAngleTrigger] = useState(0);
+  const [autoRotate, setAutoRotate] = useState(false);
+  const controlsRef = useRef<any>(null);
   const [isMobile, setIsMobile] = useState(() => typeof window !== "undefined" && window.innerWidth < 768);
   const activeMode = props.viewMode ?? "3d";
   const regionalInsights = props.regionalInsights ?? [];
@@ -607,9 +714,14 @@ export default function HoloModel3D(props: HoloModel3DProps) {
   const cyclePreset = () =>
     setPreset(p => p === "ecorche" ? "clay" : p === "clay" ? "realistic" : p === "realistic" ? "anatomy" : p === "anatomy" ? "thermal" : "ecorche");
 
-  // Adaptive camera position for mobile portrait vs desktop landscape
-  const cameraPos: [number, number, number] = isMobile ? [0, 0.48, 4.0] : [0, 0.48, 3.1];
-  const cameraFov = isMobile ? 48 : 40;
+  const handleSelectAngle = (next: CameraAnglePreset) => {
+    setCameraAngle(next);
+    setAngleTrigger(c => c + 1);
+  };
+
+  // Adaptive camera centered cleanly on full humanoid torso/head/legs (Y ~ 0.88m)
+  const cameraPos: [number, number, number] = isMobile ? [0, 0.88, 3.8] : [0, 0.88, 3.1];
+  const cameraFov = isMobile ? 46 : 38;
 
   return (
     <div className="absolute inset-0 z-0 overflow-hidden" style={{ background: "#3e424a" }}>
@@ -644,9 +756,14 @@ export default function HoloModel3D(props: HoloModel3DProps) {
               <RealHumanoid3D {...props} heatMapEnabled={heatMapEnabled} preset={preset} regionalInsights={regionalInsights} />
             </Suspense>
 
+            <CameraRig angle={cameraAngle} angleTrigger={angleTrigger} controlsRef={controlsRef} isMobile={isMobile} />
+
             <OrbitControls 
-              target={[0, 0.38, 0]} 
+              ref={controlsRef}
+              target={[0, 0.88, 0]} 
               enablePan={false} 
+              autoRotate={autoRotate}
+              autoRotateSpeed={1.6}
               minPolarAngle={Math.PI / 6} 
               maxPolarAngle={Math.PI / 1.6} 
               minDistance={1.2} 
@@ -663,14 +780,40 @@ export default function HoloModel3D(props: HoloModel3DProps) {
             )}
           </Canvas>
 
-          {/* Preset Controls */}
-          <div className="absolute top-16 md:top-20 left-4 md:left-[272px] z-20 flex flex-row md:flex-col gap-2 pointer-events-auto">
+          {/* Preset & Camera Angle Controls */}
+          <div className="absolute top-16 md:top-20 left-4 md:left-[272px] z-20 flex flex-row flex-wrap md:flex-col gap-2 pointer-events-auto">
             <button onClick={() => setHeatMapEnabled(p => !p)} className={`px-3 py-1.5 rounded-xl text-[11px] md:text-xs font-bold flex items-center gap-1.5 backdrop-blur-xl border shadow-lg transition-all cursor-pointer ${heatMapEnabled ? "bg-orange-500/20 border-orange-400/50 text-orange-300 shadow-orange-500/15" : "bg-black/60 border-white/10 text-gray-400 hover:text-white"}`}>
               <Flame className={`w-3.5 h-3.5 ${heatMapEnabled ? "text-orange-400 animate-pulse" : "text-gray-500"}`} /> Heat Map {heatMapEnabled ? "ON" : "OFF"}
             </button>
             <button onClick={cyclePreset} className="px-3 py-1.5 rounded-xl text-[11px] md:text-xs font-bold flex items-center gap-1.5 bg-black/60 border border-white/10 text-gray-300 hover:text-white backdrop-blur-xl shadow-lg transition-all cursor-pointer">
               <Layers className="w-3.5 h-3.5 text-slate-400" /> {SKIN_PRESETS[preset].label}
             </button>
+            <div className="flex items-center gap-1 bg-black/65 border border-white/10 rounded-xl p-1 backdrop-blur-xl shadow-lg">
+              {(["front", "side", "back"] as CameraAnglePreset[]).map((dir) => (
+                <button
+                  key={dir}
+                  onClick={() => handleSelectAngle(dir)}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                    cameraAngle === dir
+                      ? "bg-cyan-500/25 text-cyan-300 border border-cyan-400/40"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {dir}
+                </button>
+              ))}
+              <button
+                onClick={() => setAutoRotate(p => !p)}
+                title="Toggle 3D auto-spin"
+                className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
+                  autoRotate
+                    ? "bg-emerald-500/25 text-emerald-300 border border-emerald-400/40"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                <RotateCw className={`w-3 h-3 ${autoRotate ? "animate-spin" : ""}`} />
+              </button>
+            </div>
           </div>
 
           <div className="hidden md:flex absolute bottom-4 left-4 z-20 pointer-events-none items-center gap-2 bg-black/50 backdrop-blur-md border border-white/10 px-3.5 py-1.5 rounded-xl text-[11px] text-white/60 shadow-lg">

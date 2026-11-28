@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -12,12 +13,15 @@ import 'package:image_picker/image_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../app/theme.dart';
 import '../../core/network/dio_client.dart';
+import '../../core/services/local_twin_engine.dart';
+import '../../core/storage/app_database.dart';
 import '../../core/sync/sync_manager.dart';
 import '../auth/auth_repository.dart';
+import '../digital_twin/avatar_provider.dart';
 import 'clinical_risk_engine.dart';
 import 'pose_filters.dart';
 
-enum CaptureMode { sitToStand, standingPosture, squatAnalysis, gaitAnalysis, staticImage }
+enum CaptureMode { sitToStand, standingPosture, squatAnalysis, bicepsCurls, gaitAnalysis, staticImage }
 
 enum CaptureStage { hub, modeSelect, setup, countdown, recording, processing, staticUpload }
 
@@ -62,8 +66,12 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
 
   double _minKneeAngle = 180;
   double _maxKneeAngle = 0;
+  double _minElbowAngle = 180;
+  double _maxElbowAngle = 0;
   double _symmetrySum = 0;
-  int _framesAnalyzed = 0;
+  int _lowerFrames = 0;
+  int _upperFrames = 0;
+  int _armFrames = 0;
   double _shoulderTiltSum = 0;
   double _hipTiltSum = 0;
   double _headFwdSum = 0;
@@ -82,11 +90,11 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
   Size _staticImgSize = Size.zero;
 
   // Processing state
-  final List<(String, String)> _processSteps = [
-    ('Extracting 33 skeletal landmarks', 'done'),
-    ('Computing joint angles & ROM', 'running'),
+  List<(String, String)> _processSteps = [
+    ('Extracting 33 skeletal landmarks', 'pending'),
+    ('Computing joint angles & ROM', 'pending'),
     ('Evaluating Clinical Risk Engine', 'pending'),
-    ('Syncing Capability Profile & AI Insights', 'pending'),
+    ('Syncing Capability Profile & 3D Twin', 'pending'),
   ];
 
   @override
@@ -143,7 +151,7 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
     });
   }
 
-  Future<void> _beginLiveCapture() async {
+  Future<void> _beginLiveCapture({CameraLensDirection? overrideDirection}) async {
     _resetMetrics();
     final cameras = await availableCameras();
     if (cameras.isEmpty) {
@@ -154,14 +162,18 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
       return;
     }
 
-    final frontCam = cameras.firstWhere(
-      (c) => c.lensDirection == CameraLensDirection.front,
+    final targetDir = overrideDirection ?? _lensDirection;
+    final chosenCam = cameras.firstWhere(
+      (c) => c.lensDirection == targetDir,
       orElse: () => cameras.first,
     );
-    _lensDirection = frontCam.lensDirection;
+    _lensDirection = chosenCam.lensDirection;
+
+    await _cameraController?.stopImageStream().catchError((_) {});
+    await _cameraController?.dispose();
 
     final ctrl = CameraController(
-      frontCam,
+      chosenCam,
       ResolutionPreset.medium,
       enableAudio: false,
       imageFormatGroup: Platform.isAndroid ? ImageFormatGroup.nv21 : ImageFormatGroup.bgra8888,
@@ -176,6 +188,7 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
 
     await ctrl.startImageStream(_onCameraFrame);
 
+    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() => _elapsedSec++);
@@ -187,20 +200,33 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
     });
   }
 
+  Future<void> _flipCamera() async {
+    if (_stage != CaptureStage.recording) return;
+    final nextDir = _lensDirection == CameraLensDirection.front
+        ? CameraLensDirection.back
+        : CameraLensDirection.front;
+    _timer?.cancel();
+    await _beginLiveCapture(overrideDirection: nextDir);
+  }
+
   void _resetMetrics() {
     _elapsedSec = 0;
     _reps = 0;
     _liveRom = 0;
     _liveSymmetry = 100;
-    _postureScore = 95;
+    _postureScore = 100;
     _liveHipDrop = 0;
     _activeAlerts = [];
     _prevStanding = false;
     _repLatch = false;
     _minKneeAngle = 180;
     _maxKneeAngle = 0;
+    _minElbowAngle = 180;
+    _maxElbowAngle = 0;
     _symmetrySum = 0;
-    _framesAnalyzed = 0;
+    _lowerFrames = 0;
+    _upperFrames = 0;
+    _armFrames = 0;
     _shoulderTiltSum = 0;
     _hipTiltSum = 0;
     _headFwdSum = 0;
@@ -313,8 +339,52 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
     final rAnkle = lm[PoseLandmarkType.rightAnkle];
     final lShoulder = lm[PoseLandmarkType.leftShoulder];
     final rShoulder = lm[PoseLandmarkType.rightShoulder];
+    final lElbow = lm[PoseLandmarkType.leftElbow];
+    final rElbow = lm[PoseLandmarkType.rightElbow];
+    final lWrist = lm[PoseLandmarkType.leftWrist];
+    final rWrist = lm[PoseLandmarkType.rightWrist];
     final nose = lm[PoseLandmarkType.nose];
 
+    double? curLKnee;
+    double? curRKnee;
+    double curValgus = 0.0;
+    double? curLElbow;
+    double? curRElbow;
+
+    // Upper-limb biceps curl tracking
+    if (_mode == CaptureMode.bicepsCurls &&
+        PoseMath.isReliable(lShoulder) &&
+        PoseMath.isReliable(lElbow) &&
+        PoseMath.isReliable(lWrist) &&
+        PoseMath.isReliable(rShoulder) &&
+        PoseMath.isReliable(rElbow) &&
+        PoseMath.isReliable(rWrist)) {
+      final le = PoseMath.calculateAngle3D(lShoulder!, lElbow!, lWrist!);
+      final re = PoseMath.calculateAngle3D(rShoulder!, rElbow!, rWrist!);
+      curLElbow = le;
+      curRElbow = re;
+      final avgElbow = (le + re) / 2.0;
+
+      if (avgElbow < _minElbowAngle) _minElbowAngle = avgElbow;
+      if (avgElbow > _maxElbowAngle) _maxElbowAngle = avgElbow;
+      final sym = (1.0 - (le - re).abs() / 180.0).clamp(0.0, 1.0);
+      _symmetrySum += sym;
+      _armFrames++;
+      _liveRom = (_maxElbowAngle - _minElbowAngle).clamp(0, 180).roundToDouble();
+      _liveSymmetry = ((_symmetrySum / _armFrames) * 100).round();
+
+      final flexed = avgElbow < 75;
+      final extended = avgElbow > 135;
+      if (flexed && !_repLatch) {
+        _repLatch = true;
+      } else if (extended && _repLatch) {
+        _reps++;
+        _repLatch = false;
+        _speak('Rep $_reps');
+      }
+    }
+
+    // Lower-body tracking
     if (PoseMath.isReliable(lHip) &&
         PoseMath.isReliable(rHip) &&
         PoseMath.isReliable(lKnee) &&
@@ -323,18 +393,26 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
         PoseMath.isReliable(rAnkle)) {
       final la = ClinicalRiskEngine.calculateAngle(lHip!, lKnee!, lAnkle!);
       final ra = ClinicalRiskEngine.calculateAngle(rHip!, rKnee!, rAnkle!);
+      curLKnee = la;
+      curRKnee = ra;
       final avg = (la + ra) / 2.0;
 
       if (avg < _minKneeAngle) _minKneeAngle = avg;
       if (avg > _maxKneeAngle) _maxKneeAngle = avg;
 
-      final valgusDelta = (la - ra).abs();
-      _kneeValgusSum += valgusDelta;
-      final sym = (1.0 - valgusDelta / 180.0).clamp(0.0, 1.0);
-      _symmetrySum += sym;
-      _framesAnalyzed++;
-      _liveRom = (_maxKneeAngle - _minKneeAngle).clamp(0, 180).roundToDouble();
-      _liveSymmetry = ((_symmetrySum / _framesAnalyzed) * 100).round();
+      curValgus = PoseMath.kneeValgusCollapseDegrees(lHip, rHip, lKnee, rKnee, lAnkle, rAnkle);
+      _kneeValgusSum += curValgus;
+      final sym = (1.0 - (la - ra).abs() / 180.0).clamp(0.0, 1.0);
+      if (_mode != CaptureMode.bicepsCurls) {
+        _symmetrySum += sym;
+        _lowerFrames++;
+        _liveRom = _mode == CaptureMode.standingPosture || _mode == CaptureMode.staticImage
+            ? avg.clamp(0, 180).roundToDouble()
+            : (_maxKneeAngle - _minKneeAngle).clamp(0, 180).roundToDouble();
+        _liveSymmetry = ((_symmetrySum / _lowerFrames) * 100).round();
+      } else {
+        _lowerFrames++;
+      }
 
       if (_mode == CaptureMode.sitToStand) {
         final standing = avg > 150;
@@ -368,48 +446,83 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
         _liveHipDrop = PoseMath.tiltDegrees(lHip, rHip);
         if (_liveHipDrop > 6) _speak('Stabilize your hips', cooldownMs: 4000);
       }
-
-      if (_kinematicsBuffer.length < 240) {
-        _kinematicsBuffer.add({
-          'timestamp_ms': DateTime.now().millisecondsSinceEpoch - _recordingStartMs,
-          'angles': {
-            'Left Knee': double.parse(la.toStringAsFixed(1)),
-            'Right Knee': double.parse(ra.toStringAsFixed(1)),
-            'Knee Valgus': double.parse((la - ra).toStringAsFixed(1)),
-            'Hip Drop': double.parse(_liveHipDrop.toStringAsFixed(1)),
-          },
-          'stress': {
-            'left_knee': ((180 - la) / 1.5).clamp(0, 100).round(),
-            'right_knee': ((180 - ra) / 1.5).clamp(0, 100).round(),
-            'left_thigh': ((180 - la) / 1.2).clamp(0, 100).round(),
-            'right_thigh': ((180 - ra) / 1.2).clamp(0, 100).round(),
-          },
-        });
-      }
-      if (_kinematicsBuffer.length % 4 == 1) {
-        _recordKeyframe(pose);
-      }
     }
 
+    // Upper-body / axial spine tracking (independent counter so averages are exact!)
+    double curShoulderTilt = 0.0;
+    double curHipTilt = 0.0;
+    double curHeadFwd = 0.0;
+    double curTrunkLean = 0.0;
     if (PoseMath.isReliable(lShoulder) &&
         PoseMath.isReliable(rShoulder) &&
         PoseMath.isReliable(lHip) &&
         PoseMath.isReliable(rHip) &&
         PoseMath.isReliable(nose)) {
-      final shoulderTilt = PoseMath.tiltDegrees(lShoulder!, rShoulder!);
-      final hipTilt = PoseMath.tiltDegrees(lHip!, rHip!);
-      final headFwd = PoseMath.forwardHeadDegrees(nose!, lShoulder, rShoulder, lHip, rHip);
-      final trunkLean = PoseMath.trunkLeanDegrees(lShoulder, rShoulder, lHip, rHip);
+      curShoulderTilt = PoseMath.tiltDegrees(lShoulder!, rShoulder!);
+      curHipTilt = PoseMath.tiltDegrees(lHip!, rHip!);
+      curHeadFwd = PoseMath.forwardHeadDegrees(nose!, lShoulder, rShoulder, lHip, rHip);
+      curTrunkLean = PoseMath.trunkLeanDegrees(lShoulder, rShoulder, lHip, rHip);
 
-      _shoulderTiltSum += shoulderTilt;
-      _hipTiltSum += hipTilt;
-      _headFwdSum += headFwd;
-      _trunkLeanSum += trunkLean;
-      _framesAnalyzed++;
-      _postureScore = (100 - (shoulderTilt * 2.1 + hipTilt * 2.2 + headFwd * 1.3 + trunkLean * 0.9))
+      _shoulderTiltSum += curShoulderTilt;
+      _hipTiltSum += curHipTilt;
+      _headFwdSum += curHeadFwd;
+      _trunkLeanSum += curTrunkLean;
+      _upperFrames++;
+      _postureScore = (100 - (curShoulderTilt * 2.1 + curHipTilt * 2.2 + curHeadFwd * 1.3 + curTrunkLean * 0.9))
           .round()
           .clamp(35, 100);
+
+      // If lower legs aren't in view during Standing/Static posture, update live posture symmetry from shoulder+hip levelness
+      if (_lowerFrames == 0 && _armFrames == 0) {
+        final axialSym = (1.0 - (curShoulderTilt + curHipTilt) / 45.0).clamp(0.45, 1.0);
+        _symmetrySum += axialSym;
+        _liveSymmetry = ((_symmetrySum / _upperFrames) * 100).round();
+        if (_liveRom == 0) _liveRom = (180.0 - curTrunkLean).clamp(110.0, 180.0).roundToDouble();
+      }
     }
+
+    // Always append real-time kinematics + stress frame whenever any segment is tracked
+    if (curLKnee != null || curLElbow != null || _upperFrames > 0) {
+      if (_kinematicsBuffer.length < 240) {
+        final lkVal = curLKnee ?? 172.0;
+        final rkVal = curRKnee ?? 172.0;
+        _kinematicsBuffer.add({
+          'timestamp_ms': _recordingStartMs > 0
+              ? math.max(0, DateTime.now().millisecondsSinceEpoch - _recordingStartMs)
+              : _kinematicsBuffer.length * 100,
+          'angles': {
+            'Left Knee': double.parse(lkVal.toStringAsFixed(1)),
+            'Right Knee': double.parse(rkVal.toStringAsFixed(1)),
+            'Knee Valgus': double.parse(curValgus.toStringAsFixed(1)),
+            'Hip Drop': double.parse((_liveHipDrop > 0 ? _liveHipDrop : curHipTilt).toStringAsFixed(1)),
+            'Shoulder Tilt': double.parse(curShoulderTilt.toStringAsFixed(1)),
+            'Trunk Lean': double.parse(curTrunkLean.toStringAsFixed(1)),
+            if (curLElbow != null) 'Left Elbow': double.parse(curLElbow.toStringAsFixed(1)),
+            if (curRElbow != null) 'Right Elbow': double.parse(curRElbow.toStringAsFixed(1)),
+          },
+          'stress': {
+            'left_knee': ((180 - lkVal) / 1.5 + curValgus * 2.5).clamp(0, 100).round(),
+            'right_knee': ((180 - rkVal) / 1.5 + curValgus * 2.0).clamp(0, 100).round(),
+            'lumbar': (curTrunkLean * 3.0 + curHipTilt * 3.5).clamp(0, 100).round(),
+            'neck': (curHeadFwd * 4.0).clamp(0, 100).round(),
+            if (curLElbow != null) 'left_arm': ((180 - curLElbow) * 0.6).clamp(0, 100).round(),
+            if (curRElbow != null) 'right_arm': ((180 - curRElbow) * 0.6).clamp(0, 100).round(),
+          },
+        });
+      }
+      if (_smoothedKeyframes.isEmpty || _kinematicsBuffer.length % 3 == 1) {
+        _recordKeyframe(pose);
+      }
+    }
+  }
+
+  void _setStepStatus(int idx, String status) {
+    if (!mounted) return;
+    setState(() {
+      final updated = List<(String, String)>.from(_processSteps);
+      updated[idx] = (updated[idx].$1, status);
+      _processSteps = updated;
+    });
   }
 
   Future<void> _stopAndProcess() async {
@@ -419,31 +532,45 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
     await _cameraController?.dispose();
     _cameraController = null;
 
-    setState(() => _stage = CaptureStage.processing);
+    setState(() {
+      _processSteps = [
+        ('Extracting 33 skeletal landmarks', 'done'),
+        ('Computing joint angles & ROM', 'running'),
+        ('Evaluating Clinical Risk Engine', 'pending'),
+        ('Syncing Capability Profile & 3D Twin', 'pending'),
+      ];
+      _stage = CaptureStage.processing;
+    });
 
     final uid = ref.read(authProvider).user?.uid ?? 'test-user';
-    final frames = _framesAnalyzed > 0 ? _framesAnalyzed : 1;
-    final avgSym = _framesAnalyzed > 0 ? (_symmetrySum / frames).clamp(0.45, 1.0) : 0.92;
-    final shoulderAvg = double.parse((_shoulderTiltSum / frames).toStringAsFixed(2));
-    final hipAvg = double.parse((_hipTiltSum / frames).toStringAsFixed(2));
-    final headAvg = double.parse((_headFwdSum / frames).toStringAsFixed(2));
-    final trunkAvg = double.parse((_trunkLeanSum / frames).toStringAsFixed(2));
-    final valgusAvg = _kneeValgusSum > 0
-        ? double.parse((_kneeValgusSum / frames).toStringAsFixed(2))
-        : double.parse(((1 - avgSym) * 18).toStringAsFixed(1));
-    final romValue = _mode == CaptureMode.standingPosture || _mode == CaptureMode.staticImage
-        ? (_liveRom > 0 ? _liveRom : 162.0)
-        : (_liveRom > 0 ? _liveRom : 88.0);
+    final upperN = _upperFrames > 0 ? _upperFrames : 1;
+    final lowerN = _lowerFrames > 0 ? _lowerFrames : 1;
+    final symCount = _mode == CaptureMode.bicepsCurls
+        ? (_armFrames > 0 ? _armFrames : upperN)
+        : (_lowerFrames > 0 ? _lowerFrames : upperN);
+
+    final avgSym = symCount > 0 ? (_symmetrySum / symCount).clamp(0.45, 1.0) : 0.94;
+    final shoulderAvg = _upperFrames > 0 ? double.parse((_shoulderTiltSum / upperN).toStringAsFixed(2)) : 0.0;
+    final hipAvg = _upperFrames > 0 ? double.parse((_hipTiltSum / upperN).toStringAsFixed(2)) : 0.0;
+    final headAvg = _upperFrames > 0 ? double.parse((_headFwdSum / upperN).toStringAsFixed(2)) : 0.0;
+    final trunkAvg = _upperFrames > 0 ? double.parse((_trunkLeanSum / upperN).toStringAsFixed(2)) : 0.0;
+    final valgusAvg = _lowerFrames > 0
+        ? double.parse((_kneeValgusSum / lowerN).toStringAsFixed(2))
+        : 0.0;
+    final romValue = _liveRom > 0
+        ? _liveRom
+        : ((_mode == CaptureMode.standingPosture || _mode == CaptureMode.staticImage) ? 172.0 : 88.0);
 
     final taskLabel = switch (_mode) {
       CaptureMode.sitToStand => 'Sit-to-Stand',
       CaptureMode.standingPosture => 'Standing-Posture',
       CaptureMode.squatAnalysis => 'Squat-Analysis',
+      CaptureMode.bicepsCurls => 'Bicep Curls',
       CaptureMode.gaitAnalysis => 'Gait-Analysis',
       CaptureMode.staticImage => 'Static-Image-Posture',
     };
 
-    final angles = {
+    final angles = <String, dynamic>{
       'Shoulder Tilt': shoulderAvg,
       'Hip Tilt': hipAvg,
       'Head Forward': headAvg,
@@ -455,7 +582,8 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
       'kneeValgus': valgusAvg,
       'trunkLean': trunkAvg,
       'ROM': romValue,
-      'Symmetry': double.parse(avgSym.toStringAsFixed(2)),
+      'Symmetry': double.parse(avgSym.toStringAsFixed(3)),
+      if (_mode == CaptureMode.bicepsCurls) 'Elbow Angle': romValue,
     };
 
     final qualityTag = _confidencePct >= 80
@@ -468,20 +596,62 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
       'pose_landmarks_json': jsonEncode({'frames': _smoothedKeyframes}),
       'joint_angles_json': jsonEncode(angles),
       'rom': romValue,
-      'movement_speed': _elapsedSec > 0 ? (_reps / (_elapsedSec / 60.0)) : 1.0,
-      'symmetry': avgSym,
-      'stability': _postureScore / 100.0,
+      'movement_speed': _elapsedSec > 0 ? double.parse((_reps / (_elapsedSec / 60.0)).toStringAsFixed(1)) : 0.0,
+      'symmetry': double.parse(avgSym.toStringAsFixed(3)),
+      'stability': double.parse((_postureScore / 100.0).toStringAsFixed(3)),
       'camera_quality': qualityTag,
       'kinematics': _kinematicsBuffer,
     };
 
+    _setStepStatus(1, 'done');
+    _setStepStatus(2, 'running');
+    final avatarState = ref.read(avatarProvider);
+    final weightKg = avatarState.userWeightKg ?? 72.0;
+
+    Map<String, dynamic>? serverRes;
+    String? serverId;
     try {
-      await ref.read(apiClientProvider).submitVisionSession(payload);
-      await ref.read(apiClientProvider).getDeepInsights(uid).catchError((_) => '');
+      final api = ref.read(apiClientProvider);
+      serverRes = await api.submitVisionSession(payload);
+      serverId = serverRes['session_id']?.toString();
+      await api.getDeepInsightsFull(uid).catchError((_) => <String, dynamic>{});
+      await api.getDashboard(uid).catchError((_) => <String, dynamic>{});
+      await api.getAnalyticsSummary(uid).catchError((_) => <String, dynamic>{});
     } catch (_) {
       await ref.read(syncManagerProvider.notifier).enqueue('vision', {'userId': uid, 'data': payload});
     }
 
+    _setStepStatus(2, 'done');
+    _setStepStatus(3, 'running');
+
+    await LocalTwinEngine.persistScanToLocalCaches(
+      AppDatabase.instance,
+      uid,
+      payload,
+      serverSessionId: serverId,
+      serverResponse: serverRes,
+      userWeightKg: weightKg,
+    );
+
+    final deepSnap = LocalTwinEngine.buildDeepInsightsFromPayload(payload, userWeightKg: weightKg);
+    ref.read(avatarProvider.notifier).setLatestScan(
+      taskType: taskLabel,
+      timestamp: DateTime.now().toIso8601String(),
+      angles: {
+        'Shoulder Tilt': shoulderAvg,
+        'Hip Tilt': hipAvg,
+        'Head Forward': headAvg,
+        'Knee Valgus': valgusAvg,
+        'Trunk Lean': trunkAvg,
+        'ROM': romValue,
+        'Symmetry': avgSym * 100.0,
+      },
+      metrics: Map<String, dynamic>.from(deepSnap['metrics'] as Map),
+    );
+    ref.read(scanRevisionProvider.notifier).state++;
+    _setStepStatus(3, 'done');
+
+    await Future.delayed(const Duration(milliseconds: 350));
     if (mounted) {
       context.go('/twin');
     }
@@ -490,6 +660,7 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
   Future<void> _pickAndAnalyzeGalleryImage() async {
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 88);
     if (picked == null) return;
+    _resetMetrics();
     final file = File(picked.path);
     final bytes = await file.readAsBytes();
     final decoded = await decodeImageFromList(bytes);
@@ -504,12 +675,15 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
       _staticPoses = poses;
       _staticImgSize = Size(decoded.width.toDouble(), decoded.height.toDouble());
       _mode = CaptureMode.staticImage;
+      _lensDirection = CameraLensDirection.back;
+      _rotation = InputImageRotation.rotation0deg;
       _stage = CaptureStage.staticUpload;
     });
 
     if (poses.isNotEmpty) {
       _imageSize = _staticImgSize;
       _analyzePoseFrame(poses.first);
+      if (mounted) setState(() {});
     }
   }
 
@@ -632,6 +806,7 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
       (CaptureMode.sitToStand, 'Sit-to-Stand Test', 'Dynamic ROM, rep speed & symmetry', Icons.chair_alt_rounded, AppColors.cyan),
       (CaptureMode.standingPosture, 'Standing Posture Scan', '10s static shoulder, hip & head tilt', Icons.accessibility_new_rounded, AppColors.purple),
       (CaptureMode.squatAnalysis, 'Squat Mechanics', 'Depth, knee valgus collapse & TTS cues', Icons.fitness_center_rounded, AppColors.orange),
+      (CaptureMode.bicepsCurls, 'Biceps Curls (Upper Limb)', 'Elbow flexion ROM & arm symmetry', Icons.sports_martial_arts_rounded, AppColors.amber),
       (CaptureMode.gaitAnalysis, 'Gait & Balance Walk', '15s cadence, stride & lateral hip drop', Icons.directions_walk_rounded, AppColors.emerald),
     ];
 
@@ -740,7 +915,16 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
                   Text(_mode.name.toUpperCase(), style: const TextStyle(fontWeight: FontWeight.w800, color: AppColors.red)),
                 ],
               ),
-              Text('${_elapsedSec}s', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: AppColors.cyan)),
+              Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Switch Camera',
+                    onPressed: _flipCamera,
+                    icon: const Icon(Icons.flip_camera_android_rounded, color: AppColors.cyan, size: 20),
+                  ),
+                  Text('${_elapsedSec}s', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 18, color: AppColors.cyan)),
+                ],
+              ),
             ],
           ),
         ),
@@ -907,10 +1091,14 @@ class _PoseCaptureScreenState extends ConsumerState<PoseCaptureScreen> {
                 const SizedBox(height: 16),
                 const Text('Processing Biomechanical Session', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 12),
-                for (final (label, _) in _processSteps)
+                for (final (label, status) in _processSteps)
                   ListTile(
                     dense: true,
-                    leading: const Icon(Icons.check_circle_outline, color: AppColors.emerald, size: 18),
+                    leading: status == 'done'
+                        ? const Icon(Icons.check_circle, color: AppColors.emerald, size: 18)
+                        : status == 'running'
+                            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                            : const Icon(Icons.radio_button_unchecked, color: AppColors.textMuted, size: 18),
                     title: Text(label, style: const TextStyle(fontSize: 13)),
                   ),
               ],

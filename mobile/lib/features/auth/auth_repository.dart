@@ -124,14 +124,20 @@ class AuthNotifier extends StateNotifier<AuthState> {
         email: fbUser.email ?? 'athlete@physiotwin.com',
         displayName: fbUser.displayName ?? (fbUser.email?.split('@').first ?? 'PhysioTwin Athlete'),
       );
-      final needsOnboard = await _syncUserToBackend(appUser);
+      final localOnboarded = prefs.getBool('physiotwin_onboarded_${appUser.uid}') ?? false;
       state = AuthState(
         user: appUser,
         googleFitToken: token,
         loading: false,
         firebaseConfigured: true,
-        needsOnboarding: needsOnboard,
+        needsOnboarding: !localOnboarded,
       );
+      // Reconcile profile & avatar body metrics asynchronously so launch never blocks on network.
+      unawaited(_syncUserToBackend(appUser).then((needsOnboard) {
+        if (mounted && state.user?.uid == appUser.uid && state.needsOnboarding != needsOnboard) {
+          state = state.copyWith(needsOnboarding: needsOnboard);
+        }
+      }));
       return;
     }
 
